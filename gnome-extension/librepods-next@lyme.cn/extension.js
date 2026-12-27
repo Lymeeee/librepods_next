@@ -38,6 +38,7 @@ const STRINGS = IS_ZH
         charging: '充电中',
         defaultName: 'AirPods',
         openSettings: '打开完整设置',
+        wearBothHint: '单耳佩戴已锁定通透',
     }
     : {
         connected: 'Connected',
@@ -53,6 +54,7 @@ const STRINGS = IS_ZH
         charging: 'Charging',
         defaultName: 'AirPods',
         openSettings: 'Open Settings',
+        wearBothHint: 'Locked (one AirPod)',
     };
 
 const MODE_OPTIONS = [
@@ -116,6 +118,7 @@ function drawBatteryRing(area, level, charging, disconnected, options = {}) {
     const {
         strokeRatio = 0.115,
         minStroke = 2.0,
+        insetRatio = 0.03,
         showChargingBolt = false,
     } = options;
 
@@ -130,7 +133,7 @@ function drawBatteryRing(area, level, charging, disconnected, options = {}) {
     const cx = w / 2;
     const cy = h / 2;
     const stroke = Math.max(minStroke, size * strokeRatio);
-    const radius = (size - stroke) / 2 - size * 0.03;
+    const radius = (size - stroke) / 2 - size * insetRatio;
     const fg = getForegroundRgba(area);
 
     cr.setOperator(cairo.Operator.CLEAR);
@@ -160,7 +163,7 @@ function drawBatteryRing(area, level, charging, disconnected, options = {}) {
     }
 
     if (showChargingBolt && !disconnected && charging) {
-        const innerSize = radius * 0.95;
+        const innerSize = radius * 0.90;
         drawLightningBolt(cr, cx, cy, innerSize, [0.20, 0.82, 0.48, 1.0]);
     }
 
@@ -182,7 +185,24 @@ function defaultState() {
         battery_case: {level: -1, charging: false, disconnected: true},
         listening_mode: 0,
         allow_off_mode: false,
+        one_bud_anc: false,
+        ear_detection_primary: 'unknown',
+        ear_detection_secondary: 'unknown',
     };
+}
+
+function isSingleBudWorn(state) {
+    if (!state || state.is_headphone)
+        return false;
+    const primary = state.ear_detection_primary || 'unknown';
+    const secondary = state.ear_detection_secondary || 'unknown';
+    if (primary === 'unknown' || secondary === 'unknown')
+        return false;
+    return (primary === 'in_ear') !== (secondary === 'in_ear');
+}
+
+function isListeningModeLocked(state) {
+    return isSingleBudWorn(state) && !state.one_bud_anc;
 }
 
 export default class LibrePodsNextExtension extends Extension {
@@ -230,6 +250,8 @@ export default class LibrePodsNextExtension extends Extension {
         this._subtitleLabel = null;
         this._earbudsRow = null;
         this._headphoneRow = null;
+        this._modeStrip = null;
+        this._modeHintLabel = null;
         this._state = defaultState();
     }
 
@@ -254,8 +276,9 @@ export default class LibrePodsNextExtension extends Extension {
                 this._state.primary_charging,
                 !this._state.connected,
                 {
-                    strokeRatio: 0.17,
-                    minStroke: 2.6,
+                    strokeRatio: 0.155,
+                    minStroke: 2.0,
+                    insetRatio: 0.05,
                     showChargingBolt: true,
                 }
             );
@@ -383,13 +406,27 @@ export default class LibrePodsNextExtension extends Extension {
         }));
 
         // Noise control section
+        const modeHeaderRow = new St.BoxLayout({
+            ...boxOrientation(false),
+            style_class: 'librepods-section-header',
+            x_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
         const modeTitle = new St.Label({
             text: STRINGS.listeningMode,
             style_class: 'librepods-section-title',
+            x_expand: true,
         });
-        rootBox.add_child(modeTitle);
+        this._modeHintLabel = new St.Label({
+            text: STRINGS.wearBothHint,
+            style_class: 'librepods-section-hint',
+            visible: false,
+        });
+        modeHeaderRow.add_child(modeTitle);
+        modeHeaderRow.add_child(this._modeHintLabel);
+        rootBox.add_child(modeHeaderRow);
 
-        const modeStrip = new St.BoxLayout({
+        this._modeStrip = new St.BoxLayout({
             ...boxOrientation(false),
             style_class: 'librepods-mode-strip',
             x_expand: true,
@@ -405,9 +442,9 @@ export default class LibrePodsNextExtension extends Extension {
             });
             btn.connect('clicked', () => this._onModeClicked(opt.id));
             this._modeButtons.set(opt.id, btn);
-            modeStrip.add_child(btn);
+            this._modeStrip.add_child(btn);
         }
-        rootBox.add_child(modeStrip);
+        rootBox.add_child(this._modeStrip);
 
         rootItem.add_child(rootBox);
         menu.addMenuItem(rootItem);
@@ -529,8 +566,20 @@ export default class LibrePodsNextExtension extends Extension {
             this._updateBatteryTile(this._batteryWidgets.case, s.battery_case);
         }
 
+        const modeLocked = isListeningModeLocked(s);
+        const effectiveMode = modeLocked ? MODE_TRANSPARENCY : s.listening_mode;
+        if (this._modeHintLabel)
+            this._modeHintLabel.visible = modeLocked;
+
         for (const [modeId, btn] of this._modeButtons.entries()) {
-            if (s.listening_mode === modeId)
+            const isLockedOut = modeLocked && modeId !== MODE_TRANSPARENCY;
+            btn.reactive = !modeLocked;
+            btn.can_focus = !modeLocked;
+            if (isLockedOut)
+                btn.add_style_class_name('librepods-mode-btn-disabled');
+            else
+                btn.remove_style_class_name('librepods-mode-btn-disabled');
+            if (effectiveMode === modeId)
                 btn.add_style_class_name('librepods-mode-btn-active');
             else
                 btn.remove_style_class_name('librepods-mode-btn-active');
@@ -602,7 +651,7 @@ export default class LibrePodsNextExtension extends Extension {
     }
 
     _onModeClicked(modeId) {
-        if (!this._state.connected)
+        if (!this._state.connected || isListeningModeLocked(this._state))
             return;
 
         // Optimistic highlight so UI responds immediately

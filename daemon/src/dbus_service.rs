@@ -2,6 +2,7 @@ use crate::bluetooth::aacp::ControlCommandIdentifiers;
 use crate::devices::enums::AirPodsNoiseControlMode;
 use crate::state::{save_auto_connect_pref, LocalAppSettings, SharedState};
 use log::{info, warn};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::{sleep, Duration};
 use zbus::object_server::SignalEmitter;
 use zbus::{connection, interface, Connection};
@@ -9,8 +10,11 @@ use zbus::{connection, interface, Connection};
 pub const DBUS_BUS_NAME: &str = "cn.lyme.LibrePodsNext.Daemon";
 pub const DBUS_OBJECT_PATH: &str = "/cn/lyme/LibrePodsNext/Daemon";
 
+pub type RefreshTx = mpsc::UnboundedSender<oneshot::Sender<Result<bool, String>>>;
+
 pub struct LibrePodsManagerInterface {
     state: SharedState,
+    refresh_tx: RefreshTx,
 }
 
 #[interface(name = "cn.lyme.LibrePodsNext.Daemon")]
@@ -19,6 +23,23 @@ impl LibrePodsManagerInterface {
     async fn get_state_json(&self) -> String {
         let snap = self.state.get_snapshot().await;
         serde_json::to_string(&snap).unwrap_or_else(|_| "{}".to_string())
+    }
+
+    /// Re-scans BlueZ for connected AirPods and performs a fresh L2CAP + AAP handshake.
+    /// Returns true if connected AirPods were found and refreshed, false if none are connected.
+    async fn refresh_connection(&self) -> zbus::fdo::Result<bool> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.refresh_tx
+            .send(reply_tx)
+            .map_err(|_| zbus::fdo::Error::Failed("Daemon event loop unavailable".to_string()))?;
+
+        match reply_rx.await {
+            Ok(Ok(connected)) => Ok(connected),
+            Ok(Err(msg)) => Err(zbus::fdo::Error::Failed(msg)),
+            Err(_) => Err(zbus::fdo::Error::Failed(
+                "Refresh request cancelled".to_string(),
+            )),
+        }
     }
 
     /// Sets AirPods listening mode:
@@ -35,9 +56,15 @@ impl LibrePodsManagerInterface {
             return Err(zbus::fdo::Error::Failed("No AirPods connected".to_string()));
         };
 
+        let snap = self.state.get_snapshot().await;
+        if snap.is_listening_mode_locked() && parsed != AirPodsNoiseControlMode::Transparency {
+            return Err(zbus::fdo::Error::Failed(
+                "Listening mode is locked to Transparency while wearing one earbud".to_string(),
+            ));
+        }
+
         // AirPods Pro 2 / AirPods 4 newer firmware blocks Off mode unless AllowOffOption is enabled.
         if parsed == AirPodsNoiseControlMode::Off {
-            let snap = self.state.get_snapshot().await;
             if !snap.allow_off_mode {
                 info!("Enabling AllowOffOption before switching to Off listening mode");
                 if let Err(e) = aacp
@@ -458,9 +485,13 @@ impl LibrePodsManagerInterface {
     async fn state_changed(emitter: &SignalEmitter<'_>, state_json: &str) -> zbus::Result<()>;
 }
 
-pub async fn start_dbus_service(shared_state: SharedState) -> zbus::Result<Connection> {
+pub async fn start_dbus_service(
+    shared_state: SharedState,
+    refresh_tx: RefreshTx,
+) -> zbus::Result<Connection> {
     let iface = LibrePodsManagerInterface {
         state: shared_state.clone(),
+        refresh_tx,
     };
     let conn = connection::Builder::session()?
         .name(DBUS_BUS_NAME)?

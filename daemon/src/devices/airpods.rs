@@ -5,7 +5,7 @@ use crate::bluetooth::aacp::{
 use crate::media_controller::MediaController;
 use crate::state::{load_auto_connect_pref, LocalAppSettings, SharedState};
 use bluer::Address;
-use log::{debug, error, info};
+use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -34,6 +34,61 @@ pub struct AirPodsDevice {
     tasks: Arc<Mutex<JoinSet<()>>>,
 }
 
+async fn connect_aacp_with_retry(aacp_manager: &mut AACPManager, mac_address: Address) -> bool {
+    const MAX_ATTEMPTS: usize = 3;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let started = std::time::Instant::now();
+        if aacp_manager.connect(mac_address).await {
+            return true;
+        }
+        if started.elapsed() >= Duration::from_secs(5) || attempt == MAX_ATTEMPTS {
+            break;
+        }
+        warn!(
+            "L2CAP connect attempt {}/{} to {} failed quickly; retrying in 500ms...",
+            attempt, MAX_ATTEMPTS, mac_address
+        );
+        sleep(Duration::from_millis(500)).await;
+    }
+    false
+}
+
+async fn run_handshake(aacp_manager: &AACPManager, stem_control: bool) {
+    if let Err(e) = aacp_manager.send_handshake().await {
+        error!("Failed to send handshake: {}", e);
+    }
+    sleep(Duration::from_millis(300)).await;
+
+    if let Err(e) = aacp_manager.send_set_feature_flags_packet().await {
+        error!("Failed to set feature flags: {}", e);
+    }
+    sleep(Duration::from_millis(300)).await;
+
+    if let Err(e) = aacp_manager.send_notification_request().await {
+        error!("Failed to request notifications: {}", e);
+    }
+    sleep(Duration::from_millis(100)).await;
+
+    if let Err(e) = aacp_manager.send_some_packet().await {
+        error!("Failed to send init packet: {}", e);
+    }
+    if let Err(e) = aacp_manager
+        .send_proximity_keys_request(vec![ProximityKeyType::Irk, ProximityKeyType::EncKey])
+        .await
+    {
+        error!("Failed to request proximity keys: {}", e);
+    }
+
+    if stem_control {
+        if let Err(e) = aacp_manager
+            .send_control_command(ControlCommandIdentifiers::StemConfig, &[0x06])
+            .await
+        {
+            error!("Failed to enable stem press detection: {}", e);
+        }
+    }
+}
+
 impl AirPodsDevice {
     pub async fn connect(
         mac_address: Address,
@@ -42,7 +97,7 @@ impl AirPodsDevice {
     ) -> Option<Self> {
         info!("Initializing AirPodsDevice for {} ({})", mac_address, initial_name);
         let mut aacp_manager = AACPManager::new();
-        if !aacp_manager.connect(mac_address).await {
+        if !connect_aacp_with_retry(&mut aacp_manager, mac_address).await {
             error!("Failed to establish L2CAP connection to {}", mac_address);
             return None;
         }
@@ -70,7 +125,7 @@ impl AirPodsDevice {
             local_settings.disconnect_when_not_wearing,
         );
 
-        shared_state
+        let session_id = shared_state
             .set_active_session(
                 addr_str.clone(),
                 aacp_manager.clone(),
@@ -96,39 +151,6 @@ impl AirPodsDevice {
         let (command_tx, mut command_rx) =
             tokio::sync::mpsc::unbounded_channel::<(ControlCommandIdentifiers, Vec<u8>)>();
         aacp_manager.set_event_channel(tx).await;
-
-        // Perform AAP handshake sequence
-        if let Err(e) = aacp_manager.send_handshake().await {
-            error!("Failed to send handshake: {}", e);
-        }
-        sleep(Duration::from_millis(250)).await;
-
-        if let Err(e) = aacp_manager.send_set_feature_flags_packet().await {
-            error!("Failed to set feature flags: {}", e);
-        }
-        sleep(Duration::from_millis(250)).await;
-
-        if let Err(e) = aacp_manager.send_notification_request().await {
-            error!("Failed to request notifications: {}", e);
-        }
-        if let Err(e) = aacp_manager.send_some_packet().await {
-            error!("Failed to send init packet: {}", e);
-        }
-        if let Err(e) = aacp_manager
-            .send_proximity_keys_request(vec![ProximityKeyType::Irk, ProximityKeyType::EncKey])
-            .await
-        {
-            error!("Failed to request proximity keys: {}", e);
-        }
-
-        if local_settings.stem_control {
-            if let Err(e) = aacp_manager
-                .send_control_command(ControlCommandIdentifiers::StemConfig, &[0x06])
-                .await
-            {
-                error!("Failed to enable stem press detection: {}", e);
-            }
-        }
 
         let tasks = Arc::new(Mutex::new(JoinSet::new()));
 
@@ -173,7 +195,7 @@ impl AirPodsDevice {
             });
         }
 
-        // Main AACP event processor
+        // Main AACP event processor (started before handshake so replies apply immediately)
         {
             let aacp_clone = aacp_manager.clone();
             let mc_clone = media_controller.clone();
@@ -183,6 +205,9 @@ impl AirPodsDevice {
             let addr_events = addr_str.clone();
             tasks.lock().await.spawn(async move {
                 while let Some(event) = rx.recv().await {
+                    if !state_clone.is_active_session(session_id).await {
+                        break;
+                    }
                     match event {
                         AACPEvent::BatteryInfo(battery_info) => {
                             state_clone
@@ -261,7 +286,7 @@ impl AirPodsDevice {
                         }
                         AACPEvent::Disconnected => {
                             info!("AACP link disconnected for {}", addr_events);
-                            if state_clone.clear_active_aacp_if(&addr_events).await {
+                            if state_clone.clear_active_session_if_id(session_id).await {
                                 state_clone
                                     .update(|snap| {
                                         *snap = Default::default();
@@ -278,6 +303,33 @@ impl AirPodsDevice {
             });
         }
 
+        // Perform AAP handshake sequence
+        run_handshake(&aacp_manager, local_settings.stem_control).await;
+
+        // One-shot auto-recovery if AirPods stayed silent right after ACL connect
+        {
+            let aacp_clone = aacp_manager.clone();
+            let state_clone = shared_state.clone();
+            let stem_ctrl = local_settings.stem_control;
+            tasks.lock().await.spawn(async move {
+                sleep(Duration::from_secs(2)).await;
+                if !state_clone.is_active_session(session_id).await {
+                    return;
+                }
+                let snap = state_clone.get_snapshot().await;
+                let missing_core_data = snap.battery_primary < 0
+                    && snap.listening_mode == 0
+                    && snap.model_number.is_empty();
+                if missing_core_data {
+                    warn!(
+                        "No initial AirPods telemetry received within 2s for {}; re-running AAP handshake",
+                        snap.address
+                    );
+                    run_handshake(&aacp_clone, stem_ctrl).await;
+                }
+            });
+        }
+
         Some(Self {
             mac_address,
             aacp_manager,
@@ -288,6 +340,6 @@ impl AirPodsDevice {
     pub async fn shutdown(&self) {
         info!("Shutting down AirPodsDevice for {}", self.mac_address);
         self.aacp_manager.disconnect().await;
-        self.tasks.lock().await.abort_all();
+        self.tasks.lock().await.shutdown().await;
     }
 }

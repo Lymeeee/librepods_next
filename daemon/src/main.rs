@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::env;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 
 #[derive(Parser)]
 #[command(name = "librepods-next-daemon", version, about = "Headless AirPods D-Bus daemon for Linux")]
@@ -63,9 +63,11 @@ async fn main() {
     );
 
     let shared_state = SharedState::new();
+    let (refresh_tx, mut refresh_rx) =
+        mpsc::unbounded_channel::<oneshot::Sender<Result<bool, String>>>();
 
     // Start Session D-Bus service first so GNOME Shell extension can bind immediately.
-    let _dbus_conn = match start_dbus_service(shared_state.clone()).await {
+    let _dbus_conn = match start_dbus_service(shared_state.clone(), refresh_tx).await {
         Ok(c) => c,
         Err(e) => {
             error!("Failed to start session D-Bus service: {}", e);
@@ -93,17 +95,7 @@ async fn main() {
                 let _ = adapter.set_powered(true).await;
                 if let Ok(device) = find_connected_airpods(&adapter).await {
                     let addr = device.address();
-                    let name = device
-                        .alias()
-                        .await
-                        .ok()
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| None)
-                        .unwrap_or_else(|| "AirPods".to_string());
-                    let name = match device.name().await {
-                        Ok(Some(n)) if !n.is_empty() => n,
-                        _ => name,
-                    };
+                    let name = resolve_device_name(&device).await;
                     info!("Found already-connected AirPods: {} ({})", name, addr);
                     if let Some(airpods) =
                         AirPodsDevice::connect(addr, name, shared_state.clone()).await
@@ -140,8 +132,10 @@ async fn main() {
                 match evt {
                     BluetoothLifecycleEvent::Connected { address, name } => {
                         let key = address.to_string();
-                        if let Some(old) = active_devices.lock().await.remove(&key) {
+                        let old = active_devices.lock().await.remove(&key);
+                        if let Some(old) = old {
                             old.shutdown().await;
+                            tokio::time::sleep(Duration::from_millis(250)).await;
                         }
                         if let Some(airpods) =
                             AirPodsDevice::connect(address, name, shared_state.clone()).await
@@ -151,7 +145,8 @@ async fn main() {
                     }
                     BluetoothLifecycleEvent::Disconnected { address } => {
                         let key = address.to_string();
-                        if let Some(old) = active_devices.lock().await.remove(&key) {
+                        let old = active_devices.lock().await.remove(&key);
+                        if let Some(old) = old {
                             old.shutdown().await;
                         }
                         if shared_state.clear_active_aacp_if(&key).await {
@@ -164,12 +159,111 @@ async fn main() {
                     }
                 }
             }
+            Some(reply_tx) = refresh_rx.recv() => {
+                let result = handle_refresh_connection(&active_devices, &shared_state).await;
+                let _ = reply_tx.send(result);
+            }
         }
     }
 
     let mut devices = active_devices.lock().await;
     for (_, dev) in devices.drain() {
         dev.shutdown().await;
+    }
+}
+
+async fn resolve_device_name(device: &bluer::Device) -> String {
+    if let Ok(Some(n)) = device.name().await {
+        if !n.is_empty() {
+            return n;
+        }
+    }
+    if let Ok(alias) = device.alias().await {
+        if !alias.is_empty() {
+            return alias;
+        }
+    }
+    "AirPods".to_string()
+}
+
+async fn handle_refresh_connection(
+    active_devices: &Arc<Mutex<HashMap<String, AirPodsDevice>>>,
+    shared_state: &SharedState,
+) -> Result<bool, String> {
+    info!("Manual connection refresh requested via D-Bus");
+
+    let session = bluer::Session::new()
+        .await
+        .map_err(|e| format!("Failed to open BlueZ session: {}", e))?;
+    let adapter = session
+        .default_adapter()
+        .await
+        .map_err(|e| format!("No default Bluetooth adapter available: {}", e))?;
+
+    if !adapter.is_powered().await.unwrap_or(false) {
+        let _ = adapter.set_powered(true).await;
+    }
+
+    match find_connected_airpods(&adapter).await {
+        Ok(device) => {
+            let addr = device.address();
+            let key = addr.to_string();
+            let name = resolve_device_name(&device).await;
+            info!(
+                "Refresh found connected AirPods in BlueZ: {} ({}); re-establishing AAP session",
+                name, addr
+            );
+
+            let drained: Vec<AirPodsDevice> = {
+                let mut map = active_devices.lock().await;
+                map.drain().map(|(_, d)| d).collect()
+            };
+            let had_existing = !drained.is_empty();
+            for old in drained {
+                old.shutdown().await;
+            }
+
+            if had_existing {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+
+            if let Some(airpods) =
+                AirPodsDevice::connect(addr, name, shared_state.clone()).await
+            {
+                active_devices.lock().await.insert(key, airpods);
+                shared_state.force_emit().await;
+                Ok(true)
+            } else {
+                shared_state.clear_active_session().await;
+                shared_state
+                    .update(|snap| {
+                        *snap = Default::default();
+                    })
+                    .await;
+                Err(format!(
+                    "AirPods connected in Bluetooth, but failed to establish AAP channel ({})",
+                    addr
+                ))
+            }
+        }
+        Err(_) => {
+            info!("Refresh found no connected AirPods in BlueZ; clearing any stale state");
+            let drained: Vec<AirPodsDevice> = {
+                let mut map = active_devices.lock().await;
+                map.drain().map(|(_, d)| d).collect()
+            };
+            for old in drained {
+                old.shutdown().await;
+            }
+            shared_state.clear_active_session().await;
+            shared_state
+                .update(|snap| {
+                    *snap = Default::default();
+                })
+                .await;
+            shared_state.force_emit().await;
+            Ok(false)
+        }
     }
 }
 

@@ -231,6 +231,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
 
         self._state: dict = {}
         self._daemon_present = False
+        self._refreshing = False
         self._syncing = False
         self._syncing_autostart = False
         self._adaptive_debounce_id = 0
@@ -251,6 +252,22 @@ class LibrePodsWindow(Adw.ApplicationWindow):
             subtitle=tr("等待连接", "Waiting for AirPods"),
         )
         header.set_title_widget(self._window_title)
+
+        self._refresh_stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        self._refresh_icon = Gtk.Image.new_from_icon_name("view-refresh-symbolic")
+        self._refresh_spinner = Gtk.Spinner()
+        self._refresh_stack.add_named(self._refresh_icon, "icon")
+        self._refresh_stack.add_named(self._refresh_spinner, "spinner")
+        self._refresh_stack.set_visible_child_name("icon")
+
+        self._refresh_btn = Gtk.Button(
+            child=self._refresh_stack,
+            tooltip_text=tr("刷新连接状态", "Refresh Connection"),
+            css_classes=["image-button"],
+            sensitive=False,
+        )
+        self._refresh_btn.connect("clicked", self._on_refresh_clicked)
+        header.pack_start(self._refresh_btn)
 
         menu_model = Gio.Menu()
 
@@ -387,7 +404,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
 
         overview_box.append(hero_card)
 
-        mode_box = Gtk.Box(
+        self._mode_box = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL,
             homogeneous=True,
             hexpand=True,
@@ -408,9 +425,23 @@ class LibrePodsWindow(Adw.ApplicationWindow):
                 first_btn = btn
             btn.connect("toggled", self._on_mode_toggled, mode_id)
             self._mode_buttons[mode_id] = btn
-            mode_box.append(btn)
+            self._mode_box.append(btn)
 
-        overview_box.append(mode_box)
+        overview_box.append(self._mode_box)
+
+        self._single_bud_hint = Gtk.Label(
+            label=tr(
+                "仅佩戴单只耳机时已锁定通透模式（开启下方「单耳降噪」可解锁）",
+                "Locked to Transparency with one AirPod (enable One-AirPod ANC below to unlock)",
+            ),
+            css_classes=["dim-label", "caption"],
+            halign=Gtk.Align.CENTER,
+            wrap=True,
+            justify=Gtk.Justification.CENTER,
+            visible=False,
+        )
+        overview_box.append(self._single_bud_hint)
+
         battery_group.add(overview_box)
         page.add(battery_group)
 
@@ -664,6 +695,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
 
     def _on_daemon_appeared(self, _conn, _name, _owner):
         self._daemon_present = True
+        self._refresh_btn.set_sensitive(not self._refreshing)
         if not self._signal_sub_id:
             bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
             self._signal_sub_id = bus.signal_subscribe(
@@ -679,6 +711,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
 
     def _on_daemon_vanished(self, _conn, _name):
         self._daemon_present = False
+        self._set_refreshing(False)
         if self._signal_sub_id:
             bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
             bus.signal_unsubscribe(self._signal_sub_id)
@@ -751,8 +784,74 @@ class LibrePodsWindow(Adw.ApplicationWindow):
             self._show_toast(tr(f"操作失败：{exc}", f"{method} failed: {exc}"))
             self._fetch_state()
 
+    def _set_refreshing(self, active: bool):
+        self._refreshing = active
+        if active:
+            self._refresh_spinner.start()
+            self._refresh_stack.set_visible_child_name("spinner")
+        else:
+            self._refresh_spinner.stop()
+            self._refresh_stack.set_visible_child_name("icon")
+        self._refresh_btn.set_sensitive(self._daemon_present and not active)
+
+    def _on_refresh_clicked(self, _btn):
+        if self._refreshing or not self._daemon_present:
+            return
+        self._set_refreshing(True)
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.call(
+            DBUS_NAME,
+            DBUS_PATH,
+            DBUS_IFACE,
+            "RefreshConnection",
+            None,
+            GLib.VariantType.new("(b)"),
+            Gio.DBusCallFlags.NONE,
+            15000,
+            None,
+            self._on_refresh_done,
+        )
+
+    def _on_refresh_done(self, bus, res):
+        self._set_refreshing(False)
+        try:
+            reply = bus.call_finish(res)
+            connected = bool(reply.unpack()[0])
+            self._fetch_state()
+            if connected:
+                self._show_toast(tr("已刷新耳机连接状态", "Connection refreshed"))
+            else:
+                self._show_toast(tr("未检测到已连接的 AirPods", "No connected AirPods found"))
+        except Exception as exc:
+            msg = str(exc)
+            if "UnknownMethod" in msg:
+                self._show_toast(
+                    tr(
+                        "后台服务版本较旧，请重启后台服务后再试",
+                        "Daemon is outdated; restart background service and try again",
+                    )
+                )
+            else:
+                self._show_toast(tr(f"刷新连接失败：{msg}", f"Refresh failed: {msg}"))
+            self._fetch_state()
+
+    def _is_single_bud_worn(self, state: dict | None = None) -> bool:
+        s = self._state if state is None else state
+        if s.get("is_headphone"):
+            return False
+        primary = s.get("ear_detection_primary") or "unknown"
+        secondary = s.get("ear_detection_secondary") or "unknown"
+        if primary == "unknown" or secondary == "unknown":
+            return False
+        return (primary == "in_ear") != (secondary == "in_ear")
+
+    def _is_listening_mode_locked(self, state: dict | None = None) -> bool:
+        s = self._state if state is None else state
+        return self._is_single_bud_worn(s) and not bool(s.get("one_bud_anc", False))
+
     # ── UI Synchronization ───────────────────────────────────────────────────
     def _apply_state(self):
+        self._refresh_btn.set_sensitive(self._daemon_present and not self._refreshing)
         if not self._daemon_present:
             self._window_title.set_subtitle(tr("后台服务未运行", "Daemon stopped"))
             self._stack.set_visible_child_name("daemon-offline")
@@ -782,9 +881,13 @@ class LibrePodsWindow(Adw.ApplicationWindow):
                 self._tile_right.update_state(s.get("battery_right"), s.get("ear_detection_secondary"))
                 self._tile_case.update_state(s.get("battery_case"))
 
-            mode = int(s.get("listening_mode", 0))
+            mode_locked = self._is_listening_mode_locked(s)
+            effective_mode = MODE_TRANSPARENCY if mode_locked else int(s.get("listening_mode", 0))
             for mid, btn in self._mode_buttons.items():
-                btn.set_active(mid == mode)
+                btn.set_active(mid == effective_mode)
+                btn.set_sensitive((not mode_locked) or mid == MODE_TRANSPARENCY)
+
+            self._single_bud_hint.set_visible(mode_locked)
 
             self._set_allow_off(bool(s.get("allow_off_mode", False)))
             self._set_one_bud_anc(bool(s.get("one_bud_anc", False)))
@@ -837,7 +940,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
 
     # ── Widget Event Handlers ────────────────────────────────────────────────
     def _on_mode_toggled(self, btn: Gtk.ToggleButton, mode_id: int):
-        if self._syncing or not btn.get_active():
+        if self._syncing or not btn.get_active() or self._is_listening_mode_locked():
             return
         self._call_dbus("SetListeningMode", "(y)", (mode_id,))
 

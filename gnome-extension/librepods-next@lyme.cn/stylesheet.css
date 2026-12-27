@@ -4,8 +4,8 @@
 }
 
 .librepods-panel-ring {
-    width: 20px;
-    height: 20px;
+    width: 16px;
+    height: 16px;
 }
 
 /* Popup card container */
@@ -133,10 +133,19 @@
 }
 
 /* Listening mode segmented pill selector */
+.librepods-section-header {
+    spacing: 8px;
+}
+
 .librepods-section-title {
     font-size: 0.84em;
     font-weight: 600;
     color: #ffffff;
+}
+
+.librepods-section-hint {
+    font-size: 0.78em;
+    color: rgba(255, 255, 255, 0.62);
 }
 
 .librepods-mode-strip {
@@ -171,4 +180,11 @@
 
 .librepods-mode-btn-active:hover {
     background-color: #4a92ea;
+}
+
+.librepods-mode-btn-disabled,
+.librepods-mode-btn-disabled:hover,
+.librepods-mode-btn-disabled:active {
+    color: rgba(255, 255, 255, 0.34);
+    background-color: transparent;
 }

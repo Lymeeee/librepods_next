@@ -7,6 +7,7 @@ use crate::media_controller::MediaController;
 use crate::utils::{get_app_settings_path, get_preferences_path};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{broadcast, RwLock};
 
@@ -217,6 +218,25 @@ impl Default for AirPodsSnapshot {
 }
 
 impl AirPodsSnapshot {
+    /// Returns true when ear detection confirms exactly one earbud is worn
+    /// (regardless of whether the other earbud is in the case, out of ear, or disconnected).
+    pub fn is_single_bud_worn(&self) -> bool {
+        if self.is_headphone {
+            return false;
+        }
+        let p = self.ear_detection_primary.as_str();
+        let s = self.ear_detection_secondary.as_str();
+        if p == "unknown" || s == "unknown" {
+            return false;
+        }
+        (p == "in_ear") != (s == "in_ear")
+    }
+
+    /// Listening mode is locked to Transparency when wearing a single earbud unless One-Bud ANC is enabled.
+    pub fn is_listening_mode_locked(&self) -> bool {
+        self.is_single_bud_worn() && !self.one_bud_anc
+    }
+
     pub fn recompute_primary_battery(&mut self) {
         if !self.battery_headphone.disconnected && self.battery_headphone.level >= 0 {
             self.is_headphone = true;
@@ -392,6 +412,7 @@ pub fn friendly_model_name(model_number: &str) -> &str {
 
 #[derive(Clone)]
 struct ActiveSession {
+    id: u64,
     address: String,
     aacp: AACPManager,
     media_controller: MediaController,
@@ -401,6 +422,7 @@ struct ActiveSession {
 pub struct SharedState {
     snapshot: Arc<RwLock<AirPodsSnapshot>>,
     active: Arc<RwLock<Option<ActiveSession>>>,
+    next_session_id: Arc<AtomicU64>,
     change_tx: broadcast::Sender<AirPodsSnapshot>,
 }
 
@@ -410,6 +432,7 @@ impl SharedState {
         Self {
             snapshot: Arc::new(RwLock::new(AirPodsSnapshot::default())),
             active: Arc::new(RwLock::new(None)),
+            next_session_id: Arc::new(AtomicU64::new(1)),
             change_tx,
         }
     }
@@ -438,18 +461,49 @@ impl SharedState {
         after
     }
 
+    pub async fn force_emit(&self) {
+        let snap = self.snapshot.read().await.clone();
+        let _ = self.change_tx.send(snap);
+    }
+
     pub async fn set_active_session(
         &self,
         address: String,
         aacp: AACPManager,
         media_controller: MediaController,
-    ) {
+    ) -> u64 {
+        let id = self.next_session_id.fetch_add(1, Ordering::SeqCst);
         let mut guard = self.active.write().await;
         *guard = Some(ActiveSession {
+            id,
             address,
             aacp,
             media_controller,
         });
+        id
+    }
+
+    pub async fn is_active_session(&self, session_id: u64) -> bool {
+        self.active
+            .read()
+            .await
+            .as_ref()
+            .map(|s| s.id == session_id)
+            .unwrap_or(false)
+    }
+
+    pub async fn clear_active_session_if_id(&self, session_id: u64) -> bool {
+        let mut guard = self.active.write().await;
+        let matches = guard.as_ref().map(|s| s.id == session_id).unwrap_or(false);
+        if matches {
+            *guard = None;
+        }
+        matches
+    }
+
+    pub async fn clear_active_session(&self) -> bool {
+        let mut guard = self.active.write().await;
+        guard.take().is_some()
     }
 
     pub async fn clear_active_aacp_if(&self, address: &str) -> bool {

@@ -400,9 +400,10 @@ impl AACPManager {
         {
             let mut state = self.state.lock().await;
             state.sender = None;
+            state.event_tx = None;
         }
         let mut tasks = self.tasks.lock().await;
-        tasks.abort_all();
+        tasks.shutdown().await;
     }
 
     async fn send_packet(&self, data: &[u8]) -> Result<()> {
