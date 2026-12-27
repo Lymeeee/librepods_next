@@ -1,9 +1,9 @@
 [Desktop Entry]
 Name=LibrePods NEXT
 GenericName=AirPods Settings
-GenericName[zh_CN]=AirPods 设置
+GenericName[zh_CN]=AirPods设置
 Comment=Manage AirPods noise control, battery, and audio settings
-Comment[zh_CN]=管理 AirPods 降噪模式、电量与音频参数
+Comment[zh_CN]=管理AirPods降噪模式、电量与音频参数
 Exec=librepods-next
 Icon=cn.lyme.LibrePodsNext
 Terminal=false

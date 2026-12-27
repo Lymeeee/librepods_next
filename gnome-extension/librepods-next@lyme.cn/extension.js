@@ -25,7 +25,6 @@ const IS_ZH = GLib.get_language_names().some(lang => lang.startsWith('zh'));
 
 const STRINGS = IS_ZH
     ? {
-        connected: '已连接',
         listeningMode: '降噪模式',
         modeOff: '关闭',
         modeTransparency: '通透',
@@ -41,7 +40,6 @@ const STRINGS = IS_ZH
         wearBothHint: '单耳佩戴已锁定通透',
     }
     : {
-        connected: 'Connected',
         listeningMode: 'Noise Control',
         modeOff: 'Off',
         modeTransparency: 'Transparency',
@@ -344,8 +342,9 @@ export default class LibrePodsNextExtension extends Extension {
             style_class: 'librepods-device-name',
         });
         this._subtitleLabel = new St.Label({
-            text: STRINGS.connected,
+            text: '',
             style_class: 'librepods-device-subtitle',
+            visible: false,
         });
 
         const settingsBtn = new St.Button({
@@ -546,9 +545,8 @@ export default class LibrePodsNextExtension extends Extension {
         this._nameLabel.text = displayName;
 
         const modelPart = s.model && s.model !== displayName ? s.model : '';
-        this._subtitleLabel.text = modelPart
-            ? `${modelPart} ${STRINGS.connected}`
-            : STRINGS.connected;
+        this._subtitleLabel.text = modelPart;
+        this._subtitleLabel.visible = modelPart.length > 0;
 
         if (s.is_headphone) {
             this._headerIcon.icon_name = null;

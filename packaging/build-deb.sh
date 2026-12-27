@@ -40,7 +40,7 @@ git config --global --add safe.directory "$ROOT_DIR" 2>/dev/null || true
 COMMIT_SHA="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo 'local')"
 COMMIT_TS="$(TZ=UTC git -C "$ROOT_DIR" show -s --format=%cd --date=format-local:%Y%m%d%H%M HEAD 2>/dev/null || date -u +%Y%m%d%H%M)"
 CRATE_VER="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$ROOT_DIR/daemon/Cargo.toml" | head -n1)"
-PKG_VER="${CRATE_VER:-0.1.2}+git${COMMIT_TS}.${COMMIT_SHA}-1"
+PKG_VER="${CRATE_VER:-0.1.3}+git${COMMIT_TS}.${COMMIT_SHA}-1"
 
 cd "$ROOT_DIR/daemon"
 cargo build --release

@@ -278,7 +278,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
         menu_model.append_section(None, autostart_section)
 
         about_section = Gio.Menu()
-        about_section.append(tr("关于 LibrePods NEXT", "About LibrePods NEXT"), "app.about")
+        about_section.append(tr("关于LibrePods NEXT", "About LibrePods NEXT"), "app.about")
         menu_model.append_section(None, about_section)
 
         popover = Gtk.PopoverMenu.new_from_model(menu_model)
@@ -333,7 +333,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
             icon_name="bluetooth-disabled-symbolic",
             title=tr("后台服务未运行", "Daemon Not Running"),
             description=tr(
-                "未检测到 librepods-next-daemon 会话服务。点击下方按钮立即启动后台服务。",
+                "未检测到librepods-next-daemon会话服务。点击下方按钮立即启动后台服务。",
                 "librepods-next-daemon is not active on the session bus.",
             ),
         )
@@ -349,9 +349,9 @@ class LibrePodsWindow(Adw.ApplicationWindow):
     def _build_disconnected_page(self) -> Gtk.Widget:
         page = Adw.StatusPage(
             icon_name="audio-headphones-symbolic",
-            title=tr("未连接 AirPods", "No AirPods Connected"),
+            title=tr("未连接AirPods", "No AirPods Connected"),
             description=tr(
-                "连接你的 AirPods 后，这里将自动显示电量、降噪模式以及全部高级参数。",
+                "连接你的AirPods后，这里将自动显示电量、降噪模式以及全部高级参数。",
                 "Connect your AirPods via Bluetooth to view battery and configure all settings.",
             ),
         )
@@ -431,7 +431,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
 
         self._single_bud_hint = Gtk.Label(
             label=tr(
-                "仅佩戴单只耳机时已锁定通透模式（开启下方「单耳降噪」可解锁）",
+                "由于您只佩戴了一边耳机，为防止晕眩故锁定在通透模式。若您有无障碍需求，可开启下方的“单耳降噪”",
                 "Locked to Transparency with one AirPod (enable One-AirPod ANC below to unlock)",
             ),
             css_classes=["dim-label", "caption"],
@@ -449,7 +449,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
         noise_group = Adw.PreferencesGroup(title=tr("降噪与聆听模式", "Noise Control"))
 
         row, self._set_allow_off, _ = make_switch_row(
-            tr("允许「关闭」聆听模式", "Off Listening Mode"),
+            tr("允许关闭聆听模式", "Off Listening Mode"),
             tr("启用后可在模式列表中选择完全关闭降噪与通透", "Allow switching listening mode to Off"),
             lambda val: self._call_dbus("SetAllowOffMode", "(b)", (val,)),
         )
@@ -489,7 +489,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
 
         cycle_row = Adw.ActionRow(
             title=tr("长按切换循环模式", "Press & Hold Cycle Modes"),
-            subtitle=tr("选择长按耳机柄时参与轮换的聆听模式（至少保留 2 项）", "Modes cycled when pressing and holding the stem"),
+            subtitle=tr("选择长按耳机柄时参与轮换的聆听模式（至少保留2项）", "Modes cycled when pressing and holding the stem"),
         )
         cycle_box = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL,
@@ -539,7 +539,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
 
         chime_row = Adw.ActionRow(
             title=tr("提示音音量", "Tone Volume"),
-            subtitle=tr("调整 AirPods 切换模式与提示音的音量", "Volume of AirPods chimes and sound effects"),
+            subtitle=tr("调整AirPods切换模式与提示音的音量", "Volume of AirPods chimes and sound effects"),
         )
         chime_box = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL,
@@ -561,7 +561,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
 
         row, self._set_hearing_aid, _ = make_switch_row(
             tr("助听器 / 听力辅助", "Hearing Aid"),
-            tr("启用 AirPods 助听器与听力辅助功能", "Enable AirPods Hearing Aid & Assist"),
+            tr("启用AirPods助听器与听力辅助功能", "Enable AirPods Hearing Aid & Assist"),
             lambda val: self._call_dbus("SetHearingAid", "(b)", (val,)),
         )
         audio_group.add(row)
@@ -599,7 +599,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
 
         row, self._set_stem_ctrl, _ = make_switch_row(
             tr("耳柄按压切歌", "Stem Press Track Control"),
-            tr("双击下一曲、三击上一曲（通过 MPRIS 控制）", "Double-press next track, triple-press previous track"),
+            tr("双击下一曲、三击上一曲（通过MPRIS控制）", "Double-press next track, triple-press previous track"),
             lambda val: self._call_dbus("SetStemControl", "(b)", (val,)),
         )
         ctrl_group.add(row)
@@ -613,14 +613,14 @@ class LibrePodsWindow(Adw.ApplicationWindow):
 
         row, self._set_disconnect_unworn, _ = make_switch_row(
             tr("摘下后释放音频输出", "Deactivate A2DP When Not Wearing"),
-            tr("双耳均摘下时关闭 A2DP 通道，防止系统误从耳机放音", "Deactivate Bluetooth A2DP sink while buds are out"),
+            tr("双耳均摘下时关闭A2DP通道，防止系统误从耳机放音", "Deactivate Bluetooth A2DP sink while buds are out"),
             lambda val: self._call_dbus("SetDisconnectWhenNotWearing", "(b)", (val,)),
         )
         ctrl_group.add(row)
 
         row, self._set_auto_connect, _ = make_switch_row(
-            tr("BLE 靠近自动重连", "BLE Auto-Connect"),
-            tr("检测到附近未连接的本机 AirPods 广播时自动连接", "Reconnect automatically when AirPods advertise nearby"),
+            tr("BLE靠近自动重连", "BLE Auto-Connect"),
+            tr("检测到附近未连接的本机AirPods广播时自动连接", "Reconnect automatically when AirPods advertise nearby"),
             lambda val: self._call_dbus("SetAutoConnect", "(b)", (val,)),
         )
         ctrl_group.add(row)
@@ -643,7 +643,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
         self._info_serial = self._make_property_row(tr("主序列号", "Serial Number"), copyable=True)
         self._info_left_serial = self._make_property_row(tr("左耳序列号", "Left Serial Number"), copyable=True)
         self._info_right_serial = self._make_property_row(tr("右耳序列号", "Right Serial Number"), copyable=True)
-        self._info_hw = self._make_property_row(tr("硬件修订版 / 厂商", "Hardware / Manufacturer"))
+        self._info_hw = self._make_property_row(tr("硬件版本号", "Hardware / Manufacturer"))
 
         for r in [
             self._info_model,
@@ -821,7 +821,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
             if connected:
                 self._show_toast(tr("已刷新耳机连接状态", "Connection refreshed"))
             else:
-                self._show_toast(tr("未检测到已连接的 AirPods", "No connected AirPods found"))
+                self._show_toast(tr("未检测到已连接的AirPods", "No connected AirPods found"))
         except Exception as exc:
             msg = str(exc)
             if "UnknownMethod" in msg:
@@ -987,7 +987,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
             self._syncing = True
             btn.set_active(True)
             self._syncing = False
-            self._show_toast(tr("长按循环至少需要保留 2 个模式", "At least 2 modes must remain enabled"))
+            self._show_toast(tr("长按循环至少需要保留2个模式", "At least 2 modes must remain enabled"))
             return
         self._call_dbus("SetListeningModeCycleMask", "(y)", (mask,))
 
@@ -1007,7 +1007,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
             "Rename",
             "(s)",
             (new_name,),
-            toast_ok=tr(f"已重命名为「{new_name}」", f"Renamed to '{new_name}'"),
+            toast_ok=tr(f"已重命名为“{new_name}”", f"Renamed to '{new_name}'"),
         )
 
     # ── Systemd Autostart Control ──────────────────────────────────────────
@@ -1167,12 +1167,12 @@ class LibrePodsApp(Adw.Application):
             dlg = Adw.AboutDialog(
                 application_name="LibrePods NEXT",
                 application_icon=APP_ID,
-                version="0.1.2",
+                version="0.1.3",
                 developer_name="Lymeeee",
                 website="https://github.com/Lymeeee/librepods_next",
                 license_type=Gtk.License.GPL_3_0,
                 comments=tr(
-                    "基于 LibrePods Rust 协议重构的原生 Libadwaita + GNOME Shell AirPods 控制工具。",
+                    "基于LibrePods Rust协议重构的原生Libadwaita + GNOME Shell AirPods控制工具。",
                     "Native Libadwaita & GNOME Shell AirPods companion backed by a Rust daemon.",
                 ),
             )
@@ -1182,7 +1182,7 @@ class LibrePodsApp(Adw.Application):
                 transient_for=self._window,
                 application_name="LibrePods NEXT",
                 application_icon=APP_ID,
-                version="0.1.2",
+                version="0.1.3",
                 developer_name="Lymeeee",
                 website="https://github.com/Lymeeee/librepods_next",
                 license_type=Gtk.License.GPL_3_0,
