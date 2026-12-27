@@ -475,6 +475,7 @@ pub async fn start_le_monitor(shared_state: SharedState) -> bluer::Result<()> {
                 });
                 active_tasks.insert(addr, handle);
             }
+            _ => {}
         }
     }
 
