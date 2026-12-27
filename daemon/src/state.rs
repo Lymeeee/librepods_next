@@ -18,6 +18,17 @@ pub struct ComponentBattery {
     pub disconnected: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LidOpenedEvent {
+    pub address: String,
+    pub name: String,
+    pub is_headphone: bool,
+    pub case_battery: i32,
+    pub left_battery: i32,
+    pub right_battery: i32,
+    pub lid_counter: u8,
+}
+
 impl Default for ComponentBattery {
     fn default() -> Self {
         Self {
@@ -258,13 +269,11 @@ impl AirPodsSnapshot {
             active_buds.push(&self.battery_right);
         }
 
-        if let Some(min_bud) = active_buds.iter().min_by_key(|b| b.level) {
-            self.battery_primary = min_bud.level;
-            self.primary_charging = active_buds.iter().any(|b| b.charging);
-            self.battery_read_failed = false;
-        } else if !self.battery_case.disconnected && self.battery_case.level >= 0 {
-            self.battery_primary = self.battery_case.level;
-            self.primary_charging = self.battery_case.charging;
+        if let Some(min_level) = active_buds.iter().map(|b| b.level).min() {
+            let lowest_buds: Vec<&&ComponentBattery> =
+                active_buds.iter().filter(|b| b.level == min_level).collect();
+            self.battery_primary = min_level;
+            self.primary_charging = lowest_buds.iter().all(|b| b.charging);
             self.battery_read_failed = false;
         } else {
             self.battery_primary = -1;
@@ -430,21 +439,32 @@ pub struct SharedState {
     active: Arc<RwLock<Option<ActiveSession>>>,
     next_session_id: Arc<AtomicU64>,
     change_tx: broadcast::Sender<AirPodsSnapshot>,
+    lid_tx: broadcast::Sender<LidOpenedEvent>,
 }
 
 impl SharedState {
     pub fn new() -> Self {
         let (change_tx, _) = broadcast::channel(64);
+        let (lid_tx, _) = broadcast::channel(32);
         Self {
             snapshot: Arc::new(RwLock::new(AirPodsSnapshot::default())),
             active: Arc::new(RwLock::new(None)),
             next_session_id: Arc::new(AtomicU64::new(1)),
             change_tx,
+            lid_tx,
         }
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<AirPodsSnapshot> {
         self.change_tx.subscribe()
+    }
+
+    pub fn subscribe_lid(&self) -> broadcast::Receiver<LidOpenedEvent> {
+        self.lid_tx.subscribe()
+    }
+
+    pub fn emit_lid_opened(&self, event: LidOpenedEvent) {
+        let _ = self.lid_tx.send(event);
     }
 
     pub async fn get_snapshot(&self) -> AirPodsSnapshot {

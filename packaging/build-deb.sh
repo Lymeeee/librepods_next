@@ -40,7 +40,7 @@ git config --global --add safe.directory "$ROOT_DIR" 2>/dev/null || true
 COMMIT_SHA="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo 'local')"
 COMMIT_TS="$(TZ=UTC git -C "$ROOT_DIR" show -s --format=%cd --date=format-local:%Y%m%d%H%M HEAD 2>/dev/null || date -u +%Y%m%d%H%M)"
 CRATE_VER="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$ROOT_DIR/daemon/Cargo.toml" | head -n1)"
-PKG_VER="${CRATE_VER:-0.1.6}+git${COMMIT_TS}.${COMMIT_SHA}-1"
+PKG_VER="${CRATE_VER:-0.1.7}+git${COMMIT_TS}.${COMMIT_SHA}-1"
 
 cd "$ROOT_DIR/daemon"
 cargo build --release
@@ -96,6 +96,68 @@ set -e
 if [ "$1" = "configure" ] && command -v systemctl >/dev/null 2>&1; then
     systemctl --global preset librepods-next.service >/dev/null 2>&1 || \
         systemctl --global enable librepods-next.service >/dev/null 2>&1 || true
+fi
+if [ "$1" = "configure" ] && [ -f /etc/bluetooth/main.conf ] && command -v python3 >/dev/null 2>&1; then
+    rc=0
+    python3 - <<'PYEOF' || rc=$?
+import os, sys
+p = "/etc/bluetooth/main.conf"
+if not os.path.isfile(p):
+    sys.exit(0)
+nl = chr(10)
+with open(p, "r+", encoding="utf-8") as f:
+    lines = f.readlines()
+    in_gen = False
+    gen_idx = None
+    changed = False
+    already = False
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            in_gen = (s == "[General]")
+            if in_gen and gen_idx is None:
+                gen_idx = i
+            continue
+        if not in_gen:
+            continue
+        if s.lower().startswith("experimental") and "=" in s:
+            k, v = s.split("=", 1)
+            if k.strip().lower() == "experimental":
+                if v.strip().lower() == "true":
+                    already = True
+                else:
+                    lines[i] = "Experimental = true" + nl
+                    changed = True
+                break
+    if not already and not changed:
+        in_gen = False
+        for i, line in enumerate(lines):
+            s = line.strip()
+            if s.startswith("[") and s.endswith("]"):
+                in_gen = (s == "[General]")
+                continue
+            if not in_gen:
+                continue
+            if s.startswith("#"):
+                u = s.lstrip("#").strip()
+                if u.lower().startswith("experimental") and "=" in u:
+                    k, _ = u.split("=", 1)
+                    if k.strip().lower() == "experimental":
+                        lines[i] = "Experimental = true" + nl
+                        changed = True
+                        break
+    if not already and not changed and gen_idx is not None:
+        lines.insert(gen_idx + 1, "Experimental = true" + nl)
+        changed = True
+    if changed:
+        f.seek(0)
+        f.writelines(lines)
+        f.truncate()
+        sys.exit(10)
+PYEOF
+    if [ "$rc" -eq 10 ] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet bluetooth.service >/dev/null 2>&1; then
+        systemctl try-restart bluetooth.service >/dev/null 2>&1 || true
+    fi
 fi
 if command -v gtk4-update-icon-cache >/dev/null 2>&1; then
     gtk4-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true

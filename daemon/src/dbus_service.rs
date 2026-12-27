@@ -483,6 +483,9 @@ impl LibrePodsManagerInterface {
 
     #[zbus(signal)]
     async fn state_changed(emitter: &SignalEmitter<'_>, state_json: &str) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn lid_opened(emitter: &SignalEmitter<'_>, event_json: &str) -> zbus::Result<()>;
 }
 
 pub async fn start_dbus_service(
@@ -519,6 +522,26 @@ pub async fn start_dbus_service(
             if let Ok(json) = serde_json::to_string(&snapshot) {
                 if let Err(e) = LibrePodsManagerInterface::state_changed(emitter, &json).await {
                     warn!("Failed to emit StateChanged D-Bus signal: {}", e);
+                }
+            }
+        }
+    });
+
+    let conn_lid = conn.clone();
+    let mut lid_rx = shared_state.subscribe_lid();
+    tokio::spawn(async move {
+        while let Ok(event) = lid_rx.recv().await {
+            let Ok(iface_ref) = conn_lid
+                .object_server()
+                .interface::<_, LibrePodsManagerInterface>(DBUS_OBJECT_PATH)
+                .await
+            else {
+                continue;
+            };
+            let emitter = iface_ref.signal_emitter();
+            if let Ok(json) = serde_json::to_string(&event) {
+                if let Err(e) = LibrePodsManagerInterface::lid_opened(emitter, &json).await {
+                    warn!("Failed to emit LidOpened D-Bus signal: {}", e);
                 }
             }
         }

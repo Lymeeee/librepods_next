@@ -40,5 +40,76 @@ if command -v gnome-extensions >/dev/null 2>&1; then
     gnome-extensions enable "$EXT_UUID" || true
 fi
 
+if [ -f /etc/bluetooth/main.conf ] && command -v python3 >/dev/null 2>&1; then
+    if ! grep -Eq '^[[:space:]]*Experimental[[:space:]]*=[[:space:]]*true([[:space:]]|$)' /etc/bluetooth/main.conf; then
+        echo "==> Enabling BlueZ Experimental = true in /etc/bluetooth/main.conf for BLE lid-open OSD"
+        SUDO_CMD=""
+        if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+            SUDO_CMD="sudo"
+        fi
+        rc=0
+        $SUDO_CMD python3 - <<'PYEOF' || rc=$?
+import os, sys
+p = "/etc/bluetooth/main.conf"
+if not os.path.isfile(p):
+    sys.exit(0)
+nl = chr(10)
+with open(p, "r+", encoding="utf-8") as f:
+    lines = f.readlines()
+    in_gen = False
+    gen_idx = None
+    changed = False
+    already = False
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            in_gen = (s == "[General]")
+            if in_gen and gen_idx is None:
+                gen_idx = i
+            continue
+        if not in_gen:
+            continue
+        if s.lower().startswith("experimental") and "=" in s:
+            k, v = s.split("=", 1)
+            if k.strip().lower() == "experimental":
+                if v.strip().lower() == "true":
+                    already = True
+                else:
+                    lines[i] = "Experimental = true" + nl
+                    changed = True
+                break
+    if not already and not changed:
+        in_gen = False
+        for i, line in enumerate(lines):
+            s = line.strip()
+            if s.startswith("[") and s.endswith("]"):
+                in_gen = (s == "[General]")
+                continue
+            if not in_gen:
+                continue
+            if s.startswith("#"):
+                u = s.lstrip("#").strip()
+                if u.lower().startswith("experimental") and "=" in u:
+                    k, _ = u.split("=", 1)
+                    if k.strip().lower() == "experimental":
+                        lines[i] = "Experimental = true" + nl
+                        changed = True
+                        break
+    if not already and not changed and gen_idx is not None:
+        lines.insert(gen_idx + 1, "Experimental = true" + nl)
+        changed = True
+    if changed:
+        f.seek(0)
+        f.writelines(lines)
+        f.truncate()
+        sys.exit(10)
+PYEOF
+        if [ "$rc" -eq 10 ] && command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet bluetooth.service >/dev/null 2>&1; then
+            $SUDO_CMD systemctl try-restart bluetooth.service || true
+        fi
+    fi
+fi
+
 echo "Done! Remember to ensure /etc/bluetooth/main.conf has:"
 echo "  DeviceID = bluetooth:004C:0000:0000"
+echo "  Experimental = true"

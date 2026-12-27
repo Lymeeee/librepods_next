@@ -36,11 +36,9 @@ const STRINGS = IS_ZH
         right: '右耳',
         caseLabel: '充电盒',
         headphone: '头戴式耳机',
-        charging: '充电中',
         defaultName: 'AirPods',
         openSettings: '打开完整设置',
         refreshConnection: '刷新连接',
-        wearBothHint: '单耳佩戴已锁定通透',
     }
     : {
         listeningMode: 'Noise Control',
@@ -52,11 +50,9 @@ const STRINGS = IS_ZH
         right: 'Right',
         caseLabel: 'Case',
         headphone: 'Headphones',
-        charging: 'Charging',
         defaultName: 'AirPods',
         openSettings: 'Open Settings',
         refreshConnection: 'Refresh Connection',
-        wearBothHint: 'Locked (one AirPod)',
     };
 
 const MODE_OPTIONS = [
@@ -102,26 +98,11 @@ function getRingAccentColor(level, charging, fg) {
     return fg;
 }
 
-function drawLightningBolt(cr, cx, cy, size, rgba) {
-    cr.save();
-    cr.setSourceRGBA(rgba[0], rgba[1], rgba[2], rgba[3]);
-    cr.moveTo(cx + size * 0.12, cy - size * 0.56);
-    cr.lineTo(cx - size * 0.34, cy + size * 0.06);
-    cr.lineTo(cx - size * 0.02, cy + size * 0.06);
-    cr.lineTo(cx - size * 0.14, cy + size * 0.56);
-    cr.lineTo(cx + size * 0.34, cy - size * 0.06);
-    cr.lineTo(cx + size * 0.02, cy - size * 0.06);
-    cr.closePath();
-    cr.fill();
-    cr.restore();
-}
-
 function drawBatteryRing(area, level, charging, disconnected, options = {}) {
     const {
         strokeRatio = 0.115,
         minStroke = 2.0,
         insetRatio = 0.03,
-        showChargingBolt = false,
         showText = false,
     } = options;
 
@@ -165,15 +146,11 @@ function drawBatteryRing(area, level, charging, disconnected, options = {}) {
         }
     }
 
-    if (showChargingBolt && !disconnected && charging) {
-        const innerSize = radius * 0.90;
-        drawLightningBolt(cr, cx, cy, innerSize, [0.20, 0.82, 0.48, 1.0]);
-    }
-
     if (showText) {
+        const pct = Math.max(0, Math.min(100, level));
         const text = disconnected || level < 0
             ? '--'
-            : `${Math.max(0, Math.min(100, level))}%`;
+            : `${pct}%${charging ? '+' : ''}`;
         const layout = PangoCairo.create_layout(cr);
         let desc;
         try {
@@ -182,7 +159,11 @@ function drawBatteryRing(area, level, charging, disconnected, options = {}) {
             desc = Pango.FontDescription.from_string('Sans');
         }
         desc.set_weight(Pango.Weight.BOLD);
-        const fontRatio = text.length >= 4 ? 0.225 : 0.255;
+        const fontRatio = text.length >= 5
+            ? 0.195
+            : text.length === 4
+                ? 0.220
+                : 0.255;
         desc.set_absolute_size(size * fontRatio * Pango.SCALE);
         layout.set_font_description(desc);
         layout.set_text(text, -1);
@@ -200,6 +181,40 @@ function drawBatteryRing(area, level, charging, disconnected, options = {}) {
     }
 
     cr.$dispose();
+}
+
+function getPanelRingBattery(state) {
+    if (!state || !state.connected)
+        return {level: -1, charging: false, disconnected: true};
+
+    if (state.is_headphone) {
+        const hp = state.battery_headphone;
+        if (hp && !hp.disconnected && hp.level >= 0) {
+            return {
+                level: hp.level,
+                charging: Boolean(hp.charging),
+                disconnected: false,
+            };
+        }
+        return {level: -1, charging: false, disconnected: true};
+    }
+
+    const activeBuds = [];
+    if (state.battery_left && !state.battery_left.disconnected && state.battery_left.level >= 0)
+        activeBuds.push(state.battery_left);
+    if (state.battery_right && !state.battery_right.disconnected && state.battery_right.level >= 0)
+        activeBuds.push(state.battery_right);
+
+    if (activeBuds.length === 0)
+        return {level: -1, charging: false, disconnected: true};
+
+    const minLevel = Math.min(...activeBuds.map(b => b.level));
+    const lowestBuds = activeBuds.filter(b => b.level === minLevel);
+    return {
+        level: minLevel,
+        charging: lowestBuds.every(b => Boolean(b.charging)),
+        disconnected: false,
+    };
 }
 
 function defaultState() {
@@ -243,6 +258,7 @@ export default class LibrePodsNextExtension extends Extension {
         this._state = defaultState();
         this._watchId = 0;
         this._signalSubId = 0;
+        this._lidSignalSubId = 0;
         this._refreshing = false;
         this._modeButtons = new Map();
         this._batteryWidgets = {};
@@ -265,6 +281,10 @@ export default class LibrePodsNextExtension extends Extension {
             Gio.DBus.session.signal_unsubscribe(this._signalSubId);
             this._signalSubId = 0;
         }
+        if (this._lidSignalSubId) {
+            Gio.DBus.session.signal_unsubscribe(this._lidSignalSubId);
+            this._lidSignalSubId = 0;
+        }
         if (this._watchId) {
             Gio.bus_unwatch_name(this._watchId);
             this._watchId = 0;
@@ -286,7 +306,6 @@ export default class LibrePodsNextExtension extends Extension {
         this._earbudsRow = null;
         this._headphoneRow = null;
         this._modeStrip = null;
-        this._modeHintLabel = null;
         this._state = defaultState();
     }
 
@@ -305,16 +324,16 @@ export default class LibrePodsNextExtension extends Extension {
             y_align: Clutter.ActorAlign.CENTER,
         });
         this._panelRing.connect('repaint', area => {
+            const ring = getPanelRingBattery(this._state);
             drawBatteryRing(
                 area,
-                this._state.battery_primary,
-                this._state.primary_charging,
-                !this._state.connected,
+                ring.level,
+                ring.charging,
+                ring.disconnected,
                 {
                     strokeRatio: 0.155,
                     minStroke: 2.0,
                     insetRatio: 0.05,
-                    showChargingBolt: true,
                 }
             );
         });
@@ -467,13 +486,7 @@ export default class LibrePodsNextExtension extends Extension {
             style_class: 'librepods-section-title',
             x_expand: true,
         });
-        this._modeHintLabel = new St.Label({
-            text: STRINGS.wearBothHint,
-            style_class: 'librepods-section-hint',
-            visible: false,
-        });
         modeHeaderRow.add_child(modeTitle);
-        modeHeaderRow.add_child(this._modeHintLabel);
         rootBox.add_child(modeHeaderRow);
 
         this._modeStrip = new St.BoxLayout({
@@ -545,15 +558,11 @@ export default class LibrePodsNextExtension extends Extension {
         widget.stateRef.charging = !disconnected && Boolean(data.charging);
         widget.stateRef.disconnected = disconnected;
 
-        if (disconnected) {
-            widget.captionLabel.text = widget.baseTitle;
+        widget.captionLabel.text = widget.baseTitle;
+        if (disconnected)
             widget.actor.add_style_class_name('librepods-battery-tile-dim');
-        } else {
-            widget.captionLabel.text = data.charging
-                ? `${widget.baseTitle} ⚡`
-                : widget.baseTitle;
+        else
             widget.actor.remove_style_class_name('librepods-battery-tile-dim');
-        }
         widget.ring.queue_repaint();
     }
 
@@ -606,8 +615,6 @@ export default class LibrePodsNextExtension extends Extension {
 
         const modeLocked = isListeningModeLocked(s);
         const effectiveMode = modeLocked ? MODE_TRANSPARENCY : s.listening_mode;
-        if (this._modeHintLabel)
-            this._modeHintLabel.visible = modeLocked;
 
         for (const [modeId, btn] of this._modeButtons.entries()) {
             const isLockedOut = modeLocked && modeId !== MODE_TRANSPARENCY;
@@ -643,6 +650,24 @@ export default class LibrePodsNextExtension extends Extension {
                 }
             );
         }
+        if (!this._lidSignalSubId) {
+            this._lidSignalSubId = Gio.DBus.session.signal_subscribe(
+                DBUS_NAME,
+                DBUS_IFACE,
+                'LidOpened',
+                DBUS_PATH,
+                null,
+                Gio.DBusSignalFlags.NONE,
+                (_conn, _sender, _path, _iface, _signal, params) => {
+                    try {
+                        const [json] = params.deepUnpack();
+                        this._onLidOpenedJson(json);
+                    } catch (e) {
+                        console.error('[librepods-next] Failed to unpack LidOpened:', e);
+                    }
+                }
+            );
+        }
         this._fetchInitialState();
     }
 
@@ -651,8 +676,62 @@ export default class LibrePodsNextExtension extends Extension {
             Gio.DBus.session.signal_unsubscribe(this._signalSubId);
             this._signalSubId = 0;
         }
+        if (this._lidSignalSubId) {
+            Gio.DBus.session.signal_unsubscribe(this._lidSignalSubId);
+            this._lidSignalSubId = 0;
+        }
         this._state = defaultState();
         this._applyState();
+    }
+
+    _onLidOpenedJson(json) {
+        let evt;
+        try {
+            evt = JSON.parse(json);
+        } catch (e) {
+            console.error('[librepods-next] Failed to parse LidOpened JSON:', e);
+            return;
+        }
+
+        const icon = evt.is_headphone ? this._maxGIcon : this._earbudsGIcon;
+        const name = evt.name && evt.name.trim().length > 0
+            ? evt.name.trim()
+            : STRINGS.defaultName;
+
+        let battery = -1;
+        if (evt.is_headphone) {
+            const buds = [evt.left_battery, evt.right_battery]
+                .filter(v => Number.isFinite(v) && v >= 0);
+            if (buds.length > 0)
+                battery = Math.min(...buds);
+            else if (Number.isFinite(evt.case_battery) && evt.case_battery >= 0)
+                battery = evt.case_battery;
+        } else if (Number.isFinite(evt.case_battery) && evt.case_battery >= 0) {
+            battery = evt.case_battery;
+        }
+
+        const clamped = battery >= 0
+            ? Math.max(0, Math.min(100, Math.round(battery)))
+            : -1;
+        const label = clamped >= 0 ? `${name} ${clamped}%` : name;
+        const level = clamped >= 0 ? clamped / 100 : null;
+        const maxLevel = clamped >= 0 ? 1 : null;
+
+        this._showNativeOsd(icon, label, level, maxLevel);
+    }
+
+    _showNativeOsd(icon, label, level, maxLevel) {
+        const osd = Main.osdWindowManager;
+        if (!osd)
+            return;
+        try {
+            if (typeof osd.showAll === 'function')
+                osd.showAll(icon, label, level, maxLevel);
+            else if (typeof osd.show === 'function')
+                osd.show(-1, icon, label, level, maxLevel);
+        } catch (e) {
+            console.error('[librepods-next] Failed to show OSD:', e);
+        }
     }
 
     _fetchInitialState() {
