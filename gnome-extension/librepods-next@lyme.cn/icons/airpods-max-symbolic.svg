@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="16" height="16">
+  <!-- Pure monochrome, stroke-free AirPods Max symbolic icon (safe for GTK/St symbolic recoloring) -->
+
+  <!-- Wide arching headband (uniform sleek 8.5px arch matching the slim side sleeves) -->
+  <path fill="#ffffff"
+        d="M 11.8 60.5
+           C 12.8 28.0, 34.8 10.5, 64.0 10.5
+           C 93.2 10.5, 115.2 28.0, 116.2 60.5
+           C 116.3 62.5, 114.8 63.8, 112.8 63.8
+           L 111.0 63.8
+           C 109.1 63.8, 107.7 62.5, 107.6 60.5
+           C 106.7 32.8, 88.4 19.0, 64.0 19.0
+           C 39.6 19.0, 21.3 32.8, 20.4 60.5
+           C 20.3 62.5, 18.9 63.8, 17.0 63.8
+           L 15.2 63.8
+           C 13.2 63.8, 11.7 62.5, 11.8 60.5 Z"/>
+
+  <!-- Left & Right slender telescoping stainless-steel arms -->
+  <rect x="13.8" y="62.2" width="4.8" height="12.2" rx="2.4" fill="#ffffff"/>
+  <rect x="109.4" y="62.2" width="4.8" height="12.2" rx="2.4" fill="#ffffff"/>
+
+  <!-- Left tilted dual-layer AirPods Max ear cup (outer aluminum cup + inner mesh cushion) -->
+  <g id="max-cup-left">
+    <path fill="#ffffff"
+          d="M 10.68 78.09 A 8.25 8.25 -25 0 1 25.63 71.11 L 42.32 106.91 A 8.25 8.25 -25 0 1 27.37 113.89 Z"/>
+    <path fill="#ffffff"
+          d="M 29.55 69.81 A 6.75 6.75 -25 0 1 41.78 64.10 L 58.05 98.99 A 6.75 6.75 -25 0 1 45.82 104.70 Z"/>
+  </g>
+
+  <!-- Right tilted dual-layer AirPods Max ear cup (exact horizontal mirror) -->
+  <use href="#max-cup-left" transform="translate(128, 0) scale(-1, 1)"/>
+</svg>

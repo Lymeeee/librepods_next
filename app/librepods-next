@@ -20,6 +20,7 @@ gi.require_version("Gdk", "4.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 APP_ID = "cn.lyme.LibrePodsNext"
+SERVICE_NAME = "librepods-next.service"
 DBUS_NAME = "cn.lyme.LibrePodsNext.Daemon"
 DBUS_PATH = "/cn/lyme/LibrePodsNext/Daemon"
 DBUS_IFACE = "cn.lyme.LibrePodsNext.Daemon"
@@ -71,8 +72,14 @@ APP_CSS = """
 }
 
 .mode-segmented button {
-    min-height: 36px;
+    min-height: 38px;
+    padding: 6px 10px;
     font-weight: 600;
+}
+
+.menu-switch-row {
+    min-height: 32px;
+    padding: 4px 12px;
 }
 
 .cycle-chip-row {
@@ -225,6 +232,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
         self._state: dict = {}
         self._daemon_present = False
         self._syncing = False
+        self._syncing_autostart = False
         self._adaptive_debounce_id = 0
         self._chime_debounce_id = 0
         self._watch_id = 0
@@ -245,10 +253,40 @@ class LibrePodsWindow(Adw.ApplicationWindow):
         header.set_title_widget(self._window_title)
 
         menu_model = Gio.Menu()
-        menu_model.append(tr("关于 LibrePods NEXT", "About LibrePods NEXT"), "app.about")
+
+        autostart_section = Gio.Menu()
+        autostart_item = Gio.MenuItem.new(None, None)
+        autostart_item.set_attribute_value("custom", GLib.Variant.new_string("autostart"))
+        autostart_section.append_item(autostart_item)
+        menu_model.append_section(None, autostart_section)
+
+        about_section = Gio.Menu()
+        about_section.append(tr("关于 LibrePods NEXT", "About LibrePods NEXT"), "app.about")
+        menu_model.append_section(None, about_section)
+
+        popover = Gtk.PopoverMenu.new_from_model(menu_model)
+        popover.connect("notify::visible", self._on_menu_popover_visible)
+
+        autostart_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=12,
+            css_classes=["menu-switch-row"],
+        )
+        autostart_label = Gtk.Label(
+            label=tr("后台服务自启", "Autostart Service"),
+            xalign=0.0,
+            hexpand=True,
+        )
+        self._autostart_switch = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self._autostart_switch.connect("notify::active", self._on_autostart_toggled)
+        autostart_box.append(autostart_label)
+        autostart_box.append(self._autostart_switch)
+        popover.add_child(autostart_box, "autostart")
+        self._refresh_autostart_switch()
+
         menu_btn = Gtk.MenuButton(
             icon_name="open-menu-symbolic",
-            menu_model=menu_model,
+            popover=popover,
             tooltip_text=tr("主菜单", "Main Menu"),
         )
         header.pack_end(menu_btn)
@@ -312,8 +350,13 @@ class LibrePodsWindow(Adw.ApplicationWindow):
     def _build_connected_page(self) -> Gtk.Widget:
         page = Adw.PreferencesPage()
 
-        # ── Overview / Battery Group ─────────────────────────────────────────
+        # ── Overview / Battery & Listening Mode Group ────────────────────────
         battery_group = Adw.PreferencesGroup()
+        overview_box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=12,
+        )
+
         hero_card = Gtk.Box(
             orientation=Gtk.Orientation.VERTICAL,
             spacing=12,
@@ -342,16 +385,12 @@ class LibrePodsWindow(Adw.ApplicationWindow):
         self._headphone_box.append(self._tile_headphone)
         hero_card.append(self._headphone_box)
 
-        battery_group.add(hero_card)
-        page.add(battery_group)
+        overview_box.append(hero_card)
 
-        # ── Group 1: Noise Control ───────────────────────────────────────────
-        noise_group = Adw.PreferencesGroup(title=tr("降噪与聆听模式", "Noise Control"))
-
-        mode_row = Adw.ActionRow(title=tr("当前模式", "Listening Mode"))
         mode_box = Gtk.Box(
             orientation=Gtk.Orientation.HORIZONTAL,
-            valign=Gtk.Align.CENTER,
+            homogeneous=True,
+            hexpand=True,
             css_classes=["linked", "mode-segmented"],
         )
         self._mode_buttons: dict[int, Gtk.ToggleButton] = {}
@@ -371,17 +410,12 @@ class LibrePodsWindow(Adw.ApplicationWindow):
             self._mode_buttons[mode_id] = btn
             mode_box.append(btn)
 
-        # Put segmented control as full-width card row underneath for spacious touch/click targets
-        mode_card = Gtk.Box(
-            orientation=Gtk.Orientation.VERTICAL,
-            spacing=8,
-        )
-        mode_box.set_homogeneous(True)
-        mode_box.set_hexpand(True)
-        mode_card.append(mode_box)
-        mode_card.set_margin_bottom(6)
-        noise_group.add(mode_card)
-        del mode_row
+        overview_box.append(mode_box)
+        battery_group.add(overview_box)
+        page.add(battery_group)
+
+        # ── Group 1: Noise Control ───────────────────────────────────────────
+        noise_group = Adw.PreferencesGroup(title=tr("降噪与聆听模式", "Noise Control"))
 
         row, self._set_allow_off, _ = make_switch_row(
             tr("允许「关闭」聆听模式", "Off Listening Mode"),
@@ -405,6 +439,9 @@ class LibrePodsWindow(Adw.ApplicationWindow):
             orientation=Gtk.Orientation.HORIZONTAL,
             spacing=8,
             valign=Gtk.Align.CENTER,
+            margin_top=6,
+            margin_bottom=6,
+            margin_start=8,
         )
         self._adaptive_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
         self._adaptive_scale.set_size_request(145, -1)
@@ -477,6 +514,9 @@ class LibrePodsWindow(Adw.ApplicationWindow):
             orientation=Gtk.Orientation.HORIZONTAL,
             spacing=8,
             valign=Gtk.Align.CENTER,
+            margin_top=6,
+            margin_bottom=6,
+            margin_start=8,
         )
         self._chime_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 15, 100, 1)
         self._chime_scale.set_size_request(145, -1)
@@ -728,7 +768,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
         try:
             name = (s.get("name") or "").strip() or "AirPods"
             model = (s.get("model") or "").strip()
-            self._window_title.set_subtitle(f"{name} · {model}" if model and model != name else name)
+            self._window_title.set_subtitle(f"{name} {model}" if model and model != name else name)
             self._stack.set_visible_child_name("connected")
 
             if s.get("is_headphone"):
@@ -791,7 +831,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
             self._info_left_serial.set_subtitle(s.get("left_serial_number") or "--")
             self._info_right_serial.set_subtitle(s.get("right_serial_number") or "--")
             hw_parts = [v for v in [s.get("hardware_revision"), s.get("manufacturer")] if v]
-            self._info_hw.set_subtitle(" · ".join(hw_parts) if hw_parts else "--")
+            self._info_hw.set_subtitle(" ".join(hw_parts) if hw_parts else "--")
         finally:
             self._syncing = False
 
@@ -867,9 +907,102 @@ class LibrePodsWindow(Adw.ApplicationWindow):
             toast_ok=tr(f"已重命名为「{new_name}」", f"Renamed to '{new_name}'"),
         )
 
+    # ── Systemd Autostart Control ──────────────────────────────────────────
+    def _is_autostart_enabled(self) -> bool:
+        try:
+            res = subprocess.run(
+                ["systemctl", "--user", "is-enabled", SERVICE_NAME],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            return (res.stdout or "").strip() in ("enabled", "enabled-runtime")
+        except Exception:
+            return False
+
+    def _set_autostart_enabled(self, enabled: bool) -> tuple[bool, str]:
+        try:
+            if enabled:
+                subprocess.run(
+                    ["systemctl", "--user", "unmask", SERVICE_NAME],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                res = subprocess.run(
+                    ["systemctl", "--user", "enable", "--now", SERVICE_NAME],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if res.returncode != 0 and not self._is_autostart_enabled():
+                    return False, (res.stderr or res.stdout or "systemctl error").strip()
+                return True, ""
+
+            res = subprocess.run(
+                ["systemctl", "--user", "disable", SERVICE_NAME],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if self._is_autostart_enabled():
+                # Globally enabled in /etc/systemd/user/; mask per-user to opt out
+                mask_res = subprocess.run(
+                    ["systemctl", "--user", "mask", SERVICE_NAME],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if mask_res.returncode != 0 and self._is_autostart_enabled():
+                    return False, (mask_res.stderr or mask_res.stdout or "systemctl error").strip()
+            elif res.returncode != 0 and self._is_autostart_enabled():
+                return False, (res.stderr or res.stdout or "systemctl error").strip()
+            return True, ""
+        except Exception as exc:
+            return False, str(exc)
+
+    def _refresh_autostart_switch(self):
+        self._syncing_autostart = True
+        try:
+            self._autostart_switch.set_active(self._is_autostart_enabled())
+        finally:
+            self._syncing_autostart = False
+
+    def _on_menu_popover_visible(self, popover: Gtk.PopoverMenu, _pspec):
+        if popover.get_visible():
+            self._refresh_autostart_switch()
+
+    def _on_autostart_toggled(self, switch: Gtk.Switch, _pspec):
+        if self._syncing_autostart:
+            return
+        desired = switch.get_active()
+        ok, err = self._set_autostart_enabled(desired)
+        if ok:
+            self._show_toast(
+                tr("已开启后台服务开机自启", "Background service autostart enabled")
+                if desired
+                else tr("已关闭后台服务开机自启", "Background service autostart disabled")
+            )
+        else:
+            self._refresh_autostart_switch()
+            self._show_toast(tr(f"设置自启失败：{err}", f"Failed to update autostart: {err}"))
+
     def _on_start_daemon_clicked(self, _btn):
         try:
-            subprocess.Popen(["systemctl", "--user", "start", "librepods-next.service"])
+            res = subprocess.run(
+                ["systemctl", "--user", "is-enabled", SERVICE_NAME],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if (res.stdout or "").strip() == "masked":
+                subprocess.run(
+                    ["systemctl", "--user", "unmask", SERVICE_NAME],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+            subprocess.Popen(["systemctl", "--user", "start", SERVICE_NAME])
             self._show_toast(tr("正在启动后台服务…", "Starting background service…"))
         except Exception as exc:
             self._show_toast(tr(f"启动失败：{exc}", f"Failed to start daemon: {exc}"))

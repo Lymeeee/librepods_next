@@ -9,9 +9,13 @@
 }
 
 /* Popup card container */
-.librepods-menu-item {
+.popup-menu-item.librepods-menu-item,
+.popup-menu-item.librepods-menu-item:insensitive,
+.librepods-menu-item,
+.librepods-menu-item:insensitive {
     padding: 0 !important;
     background-color: transparent !important;
+    color: #ffffff !important;
 }
 
 .librepods-menu-item:hover,
@@ -24,6 +28,7 @@
     min-width: 296px;
     padding: 14px 16px 16px 16px;
     spacing: 12px;
+    color: #ffffff;
 }
 
 /* Header */
@@ -35,11 +40,13 @@
     width: 38px;
     height: 38px;
     border-radius: 999px;
-    background-color: rgba(255, 255, 255, 0.11);
+    background-color: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
 }
 
 .librepods-header-icon {
-    icon-size: 18px;
+    icon-size: 22px;
+    color: #ffffff;
 }
 
 .librepods-title-col {
@@ -49,31 +56,34 @@
 .librepods-device-name {
     font-size: 1.08em;
     font-weight: 700;
+    color: #ffffff;
 }
 
 .librepods-device-subtitle {
     font-size: 0.84em;
-    opacity: 0.68;
+    color: rgba(255, 255, 255, 0.85);
 }
 
 .librepods-settings-btn {
     width: 32px;
     height: 32px;
     border-radius: 999px;
-    background-color: rgba(255, 255, 255, 0.08);
+    background-color: rgba(255, 255, 255, 0.10);
+    color: #ffffff;
     transition-duration: 120ms;
 }
 
 .librepods-settings-btn:hover {
-    background-color: rgba(255, 255, 255, 0.16);
+    background-color: rgba(255, 255, 255, 0.18);
 }
 
 .librepods-settings-btn:active {
-    background-color: rgba(255, 255, 255, 0.22);
+    background-color: rgba(255, 255, 255, 0.24);
 }
 
 .librepods-settings-icon {
     icon-size: 16px;
+    color: #ffffff;
 }
 
 /* Battery tiles */
@@ -84,12 +94,13 @@
 .librepods-battery-tile {
     padding: 10px 8px 9px 8px;
     border-radius: 12px;
-    background-color: rgba(255, 255, 255, 0.06);
+    background-color: rgba(255, 255, 255, 0.08);
+    color: #ffffff;
     spacing: 6px;
 }
 
 .librepods-battery-tile-dim {
-    opacity: 0.5;
+    opacity: 0.48;
 }
 
 .librepods-tile-ring-wrap {
@@ -100,22 +111,24 @@
 .librepods-tile-ring {
     width: 46px;
     height: 46px;
+    color: #ffffff;
 }
 
 .librepods-tile-pct {
     font-size: 0.78em;
     font-weight: 700;
+    color: #ffffff;
 }
 
 .librepods-tile-label {
     font-size: 0.82em;
-    opacity: 0.82;
+    color: #ffffff;
 }
 
 /* Divider */
 .librepods-separator {
     height: 1px;
-    background-color: rgba(255, 255, 255, 0.10);
+    background-color: rgba(255, 255, 255, 0.14);
     margin: 2px 0;
 }
 
@@ -123,13 +136,13 @@
 .librepods-section-title {
     font-size: 0.84em;
     font-weight: 600;
-    opacity: 0.72;
+    color: #ffffff;
 }
 
 .librepods-mode-strip {
     padding: 4px;
     border-radius: 14px;
-    background-color: rgba(255, 255, 255, 0.07);
+    background-color: rgba(255, 255, 255, 0.09);
     spacing: 4px;
 }
 
@@ -138,16 +151,17 @@
     border-radius: 10px;
     font-size: 0.88em;
     font-weight: 600;
+    color: #ffffff;
     background-color: transparent;
     transition-duration: 120ms;
 }
 
 .librepods-mode-btn:hover {
-    background-color: rgba(255, 255, 255, 0.11);
+    background-color: rgba(255, 255, 255, 0.14);
 }
 
 .librepods-mode-btn:active {
-    background-color: rgba(255, 255, 255, 0.16);
+    background-color: rgba(255, 255, 255, 0.20);
 }
 
 .librepods-mode-btn-active {

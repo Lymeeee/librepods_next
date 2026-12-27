@@ -1,18 +1,110 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#3584e4"/>
-      <stop offset="100%" stop-color="#1c71d8"/>
-    </linearGradient>
-    <linearGradient id="ring" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#8ff0a4"/>
-      <stop offset="100%" stop-color="#33d17a"/>
-    </linearGradient>
+    <!-- Lower charging case silhouette (exact photo proportions, smooth R=24 corners) -->
+    <path id="caseFrontPath"
+          d="M 15.5 68.7
+             A 1.5 1.5 0 0 1 17.0 67.2
+             L 111.0 67.2
+             A 1.5 1.5 0 0 1 112.5 68.7
+             L 112.5 96.4
+             A 24 24 0 0 1 88.5 120.4
+             L 39.5 120.4
+             A 24 24 0 0 1 15.5 96.4 Z"/>
+
+    <!-- Clip seated Left bud cleanly at the case front lip -->
+    <clipPath id="aboveLipClip">
+      <rect x="0" y="0" width="128" height="67.6"/>
+    </clipPath>
+
+    <!-- Authentic AirPods Pro 2 Left Earbud (clean flat-modern cool-white, no drop shadow) -->
+    <g id="real-airpod-left">
+      <!-- Unified seamless pure-white head + short authentic stubby stem -->
+      <path d="M 32.8 48.2
+               L 32.8 68.8
+               C 32.8 71.3, 35.2 72.8, 38.3 72.8
+               C 41.4 72.8, 43.8 71.3, 43.8 68.8
+               L 43.8 53.0
+               C 47.6 53.0, 51.6 50.8, 53.8 47.0
+               C 56.8 41.8, 55.2 34.4, 49.6 30.2
+               C 42.6 25.0, 32.2 25.4, 28.4 31.8
+               C 25.0 37.6, 27.0 44.6, 32.8 48.2 Z"
+            fill="#ffffff"/>
+
+      <!-- Delicate curved silver bottom contact cap on stem -->
+      <path d="M 33.7 70.0
+               C 34.6 71.8, 36.2 72.6, 38.3 72.6
+               C 40.4 72.6, 42.0 71.8, 42.9 70.0
+               C 41.5 70.6, 40.0 70.9, 38.3 70.9
+               C 36.6 70.9, 35.1 70.6, 33.7 70.0 Z"
+            fill="#9fa6b3"/>
+
+      <!-- Continuous curved bottom contour of head connecting cleanly across top of stem into ear-tip -->
+      <path d="M 32.8 48.2 C 35.6 50.2, 38.6 51.2, 41.8 51.0"
+            fill="none" stroke="#d5dae3" stroke-width="0.9" stroke-linecap="round"/>
+
+      <!-- Plump round white silicone ear-tip cushion (continuous closed contour, zero gaps) -->
+      <ellipse cx="49.2" cy="45.2" rx="10.0" ry="10.4"
+               transform="rotate(24 49.2 45.2)"
+               fill="#f5f7fa" stroke="#d5dae3" stroke-width="0.85"/>
+
+      <!-- Single clean outer contour around head + stem -->
+      <path d="M 32.8 48.2
+               L 32.8 68.8
+               C 32.8 71.3, 35.2 72.8, 38.3 72.8
+               C 41.4 72.8, 43.8 71.3, 43.8 68.8
+               L 43.8 53.8
+               M 53.4 35.6
+               C 52.4 33.4, 51.0 31.4, 49.6 30.2
+               C 42.6 25.0, 32.2 25.4, 28.4 31.8
+               C 25.0 37.6, 27.0 44.6, 32.8 48.2"
+            fill="none" stroke="#000000" stroke-opacity="0.11" stroke-width="0.75" stroke-linecap="round" stroke-linejoin="round"/>
+
+      <!-- Compact chubby black outer acoustic grille (+36 deg) -->
+      <rect x="31.5" y="33.3" width="6.8" height="3.8" rx="1.9"
+            transform="rotate(36 34.9 35.2)"
+            fill="#23262e"/>
+
+      <!-- Recessed dark elliptical ear-tip speaker opening -->
+      <ellipse cx="51.2" cy="46.4" rx="2.5" ry="4.2"
+               transform="rotate(26 51.2 46.4)"
+               fill="#363b45"/>
+    </g>
   </defs>
-  <rect x="10" y="10" width="108" height="108" rx="26" fill="url(#bg)"/>
-  <circle cx="64" cy="64" r="38" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="8"/>
-  <path d="M 64 26 A 38 38 0 1 1 31.1 83" fill="none" stroke="url(#ring)" stroke-width="8" stroke-linecap="round"/>
-  <path d="M 46 66 A 18 18 0 0 1 82 66" fill="none" stroke="#ffffff" stroke-width="5.5" stroke-linecap="round"/>
-  <rect x="41" y="62" width="10" height="18" rx="5" fill="#ffffff"/>
-  <rect x="77" y="62" width="10" height="18" rx="5" fill="#ffffff"/>
+
+  <!-- 1. Open Wide Rounded Charging Case Lid (exact 2.0px uniform concentric white rim on all sides) -->
+  <rect x="15.5" y="31.5" width="97" height="36" rx="18" fill="#ffffff" stroke="#d2d7e0" stroke-width="0.75"/>
+  <!-- Inner lid recess (exact 2.0px uniform inset, concentric rx=16) -->
+  <rect x="17.5" y="33.5" width="93" height="32" rx="16" fill="#e1e5ec"/>
+  <!-- Twin concentric capsule (stadium) inner hollows: exact 2.5px inset, rx=13.5 concentric with rx=16 & rx=18 -->
+  <rect x="20.0" y="36.0" width="41.5" height="27.0" rx="13.5" fill="#d0d5df"/>
+  <rect x="66.5" y="36.0" width="41.5" height="27.0" rx="13.5" fill="#d0d5df"/>
+
+  <!-- Clean flat cool-gray center hinge (rounded top corners, straight vertical sides down into case lip) -->
+  <path d="M 44 67.5 L 44 63.4 A 2.6 2.6 0 0 1 46.6 60.8 L 81.4 60.8 A 2.6 2.6 0 0 1 84 63.4 L 84 67.5 Z" fill="#9ea5b2"/>
+  <line x1="54" y1="60.8" x2="54" y2="67.5" stroke="#7d8492" stroke-width="0.9" opacity="0.65"/>
+  <line x1="74" y1="60.8" x2="74" y2="67.5" stroke="#7d8492" stroke-width="0.9" opacity="0.65"/>
+
+  <!-- 2. Left AirPod Pro (LOWER, seated cleanly inside the left charging slot) -->
+  <g clip-path="url(#aboveLipClip)">
+    <use href="#real-airpod-left"/>
+  </g>
+
+  <!-- 3. Right AirPod Pro (HIGHER, lifted cleanly out above the right slot with full short stem visible) -->
+  <use href="#real-airpod-left" transform="translate(128, -16) scale(-1, 1)"/>
+
+  <!-- 4. Pure Solid White Lower Charging Case Body (zero gradient, zero shadow, smooth R=24 corners) -->
+  <use href="#caseFrontPath" fill="#ffffff"/>
+  <line x1="17" y1="67.5" x2="111" y2="67.5" stroke="#e3e7ee" stroke-width="0.9"/>
+  <path d="M 15.9 68.7
+           A 1.1 1.1 0 0 1 17.0 67.6
+           L 111.0 67.6
+           A 1.1 1.1 0 0 1 112.1 68.7
+           L 112.1 96.4
+           A 23.6 23.6 0 0 1 88.5 120.0
+           L 39.5 120.0
+           A 23.6 23.6 0 0 1 15.9 96.4 Z"
+        fill="none" stroke="#000000" stroke-opacity="0.10" stroke-width="0.8"/>
+
+  <!-- Minimalist flat Adwaita green status dot -->
+  <circle cx="64" cy="83" r="2.6" fill="#33d17a"/>
 </svg>

@@ -112,34 +112,13 @@ function drawLightningBolt(cr, cx, cy, size, rgba) {
     cr.restore();
 }
 
-function drawMiniHeadphoneGlyph(cr, cx, cy, size, rgba) {
-    cr.save();
-    cr.setSourceRGBA(rgba[0], rgba[1], rgba[2], rgba[3] * 0.92);
-    cr.setLineCap(cairo.LineCap.ROUND);
+function drawBatteryRing(area, level, charging, disconnected, options = {}) {
+    const {
+        strokeRatio = 0.115,
+        minStroke = 2.0,
+        showChargingBolt = false,
+    } = options;
 
-    const archR = size * 0.36;
-    const archCy = cy + size * 0.04;
-    cr.setLineWidth(Math.max(1.2, size * 0.12));
-    cr.arc(cx, archCy, archR, Math.PI, 2 * Math.PI);
-    cr.stroke();
-
-    const cupW = size * 0.16;
-    const cupH = size * 0.32;
-    const cupY = archCy - size * 0.04;
-    const drawPill = x => {
-        const r = cupW / 2;
-        cr.newSubPath();
-        cr.arc(x + r, cupY + r, r, Math.PI, 2 * Math.PI);
-        cr.arc(x + r, cupY + cupH - r, r, 0, Math.PI);
-        cr.closePath();
-        cr.fill();
-    };
-    drawPill(cx - archR - cupW * 0.45);
-    drawPill(cx + archR - cupW * 0.55);
-    cr.restore();
-}
-
-function drawBatteryRing(area, level, charging, disconnected, showInnerGlyph) {
     const cr = area.get_context();
     const [w, h] = area.get_surface_size();
     const size = Math.min(w, h);
@@ -150,8 +129,8 @@ function drawBatteryRing(area, level, charging, disconnected, showInnerGlyph) {
 
     const cx = w / 2;
     const cy = h / 2;
-    const stroke = Math.max(2.0, size * 0.115);
-    const radius = (size - stroke) / 2 - size * 0.04;
+    const stroke = Math.max(minStroke, size * strokeRatio);
+    const radius = (size - stroke) / 2 - size * 0.03;
     const fg = getForegroundRgba(area);
 
     cr.setOperator(cairo.Operator.CLEAR);
@@ -160,7 +139,7 @@ function drawBatteryRing(area, level, charging, disconnected, showInnerGlyph) {
 
     // Track ring
     cr.setLineWidth(stroke);
-    cr.setSourceRGBA(fg[0], fg[1], fg[2], disconnected ? 0.16 : 0.26);
+    cr.setSourceRGBA(fg[0], fg[1], fg[2], disconnected ? 0.16 : 0.28);
     cr.arc(cx, cy, radius, 0, 2 * Math.PI);
     cr.stroke();
 
@@ -180,13 +159,9 @@ function drawBatteryRing(area, level, charging, disconnected, showInnerGlyph) {
         }
     }
 
-    if (showInnerGlyph) {
-        const innerSize = radius * 1.15;
-        if (!disconnected && charging) {
-            drawLightningBolt(cr, cx, cy, innerSize, [0.20, 0.82, 0.48, 1.0]);
-        } else {
-            drawMiniHeadphoneGlyph(cr, cx, cy, innerSize, fg);
-        }
+    if (showChargingBolt && !disconnected && charging) {
+        const innerSize = radius * 0.95;
+        drawLightningBolt(cr, cx, cy, innerSize, [0.20, 0.82, 0.48, 1.0]);
     }
 
     cr.$dispose();
@@ -248,6 +223,9 @@ export default class LibrePodsNextExtension extends Extension {
             this._indicator = null;
         }
         this._panelRing = null;
+        this._headerIcon = null;
+        this._earbudsGIcon = null;
+        this._maxGIcon = null;
         this._nameLabel = null;
         this._subtitleLabel = null;
         this._earbudsRow = null;
@@ -275,7 +253,11 @@ export default class LibrePodsNextExtension extends Extension {
                 this._state.battery_primary,
                 this._state.primary_charging,
                 !this._state.connected,
-                true
+                {
+                    strokeRatio: 0.17,
+                    minStroke: 2.6,
+                    showChargingBolt: true,
+                }
             );
         });
 
@@ -289,6 +271,7 @@ export default class LibrePodsNextExtension extends Extension {
         menu.removeAll();
 
         const rootItem = new PopupMenu.PopupBaseMenuItem({
+            activate: false,
             reactive: false,
             can_focus: false,
             style_class: 'librepods-menu-item',
@@ -308,13 +291,22 @@ export default class LibrePodsNextExtension extends Extension {
             y_align: Clutter.ActorAlign.CENTER,
         });
 
+        this._earbudsGIcon = Gio.icon_new_for_string(
+            GLib.build_filenamev([this.path, 'icons', 'airpods-earbuds-symbolic.svg'])
+        );
+        this._maxGIcon = Gio.icon_new_for_string(
+            GLib.build_filenamev([this.path, 'icons', 'airpods-max-symbolic.svg'])
+        );
+
+        this._headerIcon = new St.Icon({
+            gicon: this._earbudsGIcon,
+            style_class: 'librepods-header-icon',
+        });
+
         const iconBadge = new St.Bin({
             style_class: 'librepods-icon-badge',
             y_align: Clutter.ActorAlign.CENTER,
-            child: new St.Icon({
-                icon_name: 'audio-headphones-symbolic',
-                style_class: 'librepods-header-icon',
-            }),
+            child: this._headerIcon,
         });
 
         const titleCol = new St.BoxLayout({
@@ -444,7 +436,7 @@ export default class LibrePodsNextExtension extends Extension {
             y_expand: true,
         });
         ring.connect('repaint', area => {
-            drawBatteryRing(area, stateRef.level, stateRef.charging, stateRef.disconnected, false);
+            drawBatteryRing(area, stateRef.level, stateRef.charging, stateRef.disconnected);
         });
 
         const pctLabel = new St.Label({
@@ -518,14 +510,18 @@ export default class LibrePodsNextExtension extends Extension {
 
         const modelPart = s.model && s.model !== displayName ? s.model : '';
         this._subtitleLabel.text = modelPart
-            ? `${modelPart} · ${STRINGS.connected}`
+            ? `${modelPart} ${STRINGS.connected}`
             : STRINGS.connected;
 
         if (s.is_headphone) {
+            this._headerIcon.icon_name = null;
+            this._headerIcon.gicon = this._maxGIcon;
             this._earbudsRow.visible = false;
             this._headphoneRow.visible = true;
             this._updateBatteryTile(this._batteryWidgets.headphone, s.battery_headphone);
         } else {
+            this._headerIcon.icon_name = null;
+            this._headerIcon.gicon = this._earbudsGIcon;
             this._earbudsRow.visible = true;
             this._headphoneRow.visible = false;
             this._updateBatteryTile(this._batteryWidgets.left, s.battery_left);

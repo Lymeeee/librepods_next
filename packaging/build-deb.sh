@@ -89,6 +89,25 @@ Description: Rust AirPods daemon, Libadwaita control app, and GNOME Shell ring e
  in the top bar.
 EOF
 
+cat > "$PKG_DIR/DEBIAN/postinst" <<'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = "configure" ] && [ -z "$2" ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl --global preset librepods-next.service >/dev/null 2>&1 || \
+        systemctl --global enable librepods-next.service >/dev/null 2>&1 || true
+fi
+EOF
+chmod 0755 "$PKG_DIR/DEBIAN/postinst"
+
+cat > "$PKG_DIR/DEBIAN/prerm" <<'EOF'
+#!/bin/sh
+set -e
+if [ "$1" = "remove" ] && command -v systemctl >/dev/null 2>&1; then
+    systemctl --global disable librepods-next.service >/dev/null 2>&1 || true
+fi
+EOF
+chmod 0755 "$PKG_DIR/DEBIAN/prerm"
+
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR"
 dpkg-deb --root-owner-group --build "$PKG_DIR" "$OUT_DIR/librepods-next_${PKG_VER}_${DEB_ARCH}.deb"

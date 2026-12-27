@@ -80,6 +80,16 @@ install -Dm0644 %{SOURCE6} %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/c
 install -dm0755 %{buildroot}%{_datadir}/gnome-shell/extensions
 tar -xzf %{SOURCE2} -C %{buildroot}%{_datadir}/gnome-shell/extensions
 
+%post
+if [ \$1 -eq 1 ] && [ -x /usr/bin/systemctl ]; then
+    systemctl --global preset librepods-next.service >/dev/null 2>&1 || systemctl --global enable librepods-next.service >/dev/null 2>&1 || :
+fi
+
+%preun
+if [ \$1 -eq 0 ] && [ -x /usr/bin/systemctl ]; then
+    systemctl --global disable librepods-next.service >/dev/null 2>&1 || :
+fi
+
 %files
 %{_bindir}/librepods-next-daemon
 %{_bindir}/librepods-next
