@@ -1,0 +1,71 @@
+name: Build LibrePods NEXT Packages (Fedora 45 & Debian, arm64 & amd64)
+
+on:
+  push:
+    branches: [next]
+  pull_request:
+    branches: [next]
+  workflow_dispatch:
+
+jobs:
+  build-fedora-45:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+          - arch: x86_64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Fedora 45 ${{ matrix.arch }} RPM
+        run: |
+          docker run --rm --platform ${{ matrix.platform }} \
+            -v "$PWD:/work" -w /work \
+            quay.io/fedora/fedora:45 \
+            bash /work/packaging/build-rpm.sh
+
+      - name: Upload Fedora 45 ${{ matrix.arch }} RPM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: librepods-next-fedora45-${{ matrix.arch }}-rpm
+          path: out-rpm/*
+          retention-days: 14
+
+  build-debian:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+          - arch: amd64
+            runner: ubuntu-24.04
+            platform: linux/amd64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Debian ${{ matrix.arch }} DEB
+        run: |
+          docker run --rm --platform ${{ matrix.platform }} \
+            -v "$PWD:/work" -w /work \
+            debian:trixie \
+            bash /work/packaging/build-deb.sh
+
+      - name: Upload Debian ${{ matrix.arch }} DEB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: librepods-next-debian-${{ matrix.arch }}-deb
+          path: out-deb/*
+          retention-days: 14

@@ -1,0 +1,1149 @@
+use crate::devices::airpods::AirPodsInformation;
+use crate::devices::enums::{DeviceData, DeviceInformation, DeviceType};
+use crate::utils::get_devices_path;
+use bluer::{
+    l2cap::{SeqPacket, Socket, SocketAddr},
+    Address, AddressType, Error, Result,
+};
+use log::{debug, error, info};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{mpsc, Mutex};
+use tokio::task::JoinSet;
+use tokio::time::{sleep, Instant};
+
+const PSM: u16 = 0x1001;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
+const HEADER_BYTES: [u8; 4] = [0x04, 0x00, 0x04, 0x00];
+
+#[allow(dead_code)]
+pub mod opcodes {
+    pub const SET_FEATURE_FLAGS: u8 = 0x4D;
+    pub const REQUEST_NOTIFICATIONS: u8 = 0x0F;
+    pub const BATTERY_INFO: u8 = 0x04;
+    pub const CONTROL_COMMAND: u8 = 0x09;
+    pub const EAR_DETECTION: u8 = 0x06;
+    pub const CONVERSATION_AWARENESS: u8 = 0x4B;
+    pub const INFORMATION: u8 = 0x1D;
+    pub const RENAME: u8 = 0x1A;
+    pub const PROXIMITY_KEYS_REQ: u8 = 0x30;
+    pub const PROXIMITY_KEYS_RSP: u8 = 0x31;
+    pub const STEM_PRESS: u8 = 0x19;
+    pub const EQ_DATA: u8 = 0x53;
+    pub const CONNECTED_DEVICES: u8 = 0x2E;
+    pub const AUDIO_SOURCE: u8 = 0x0E;
+    pub const SMART_ROUTING: u8 = 0x10;
+    pub const SMART_ROUTING_RESP: u8 = 0x11;
+    pub const SEND_CONNECTED_MAC: u8 = 0x14;
+    pub const HEADTRACKING: u8 = 0x17;
+    pub const TIPI_3: u8 = 0x0C;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ControlCommandStatus {
+    pub identifier: ControlCommandIdentifiers,
+    pub value: Vec<u8>,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ControlCommandIdentifiers {
+    MicMode = 0x01,
+    ButtonSendMode = 0x05,
+    OwnsConnection = 0x06,
+    EarDetectionConfig = 0x0A,
+    ListeningMode = 0x0D,
+    VoiceTrigger = 0x12,
+    SingleClickMode = 0x14,
+    DoubleClickMode = 0x15,
+    ClickHoldMode = 0x16,
+    DoubleClickInterval = 0x17,
+    ClickHoldInterval = 0x18,
+    ListeningModeConfigs = 0x1A,
+    OneBudAncMode = 0x1B,
+    CrownRotationDirection = 0x1C,
+    AutoAnswerMode = 0x1E,
+    ChimeVolume = 0x1F,
+    AutomaticConnectionConfig = 0x20,
+    VolumeSwipeInterval = 0x23,
+    CallManagementConfig = 0x24,
+    VolumeSwipeMode = 0x25,
+    AdaptiveVolumeConfig = 0x26,
+    SoftwareMuteConfig = 0x27,
+    ConversationDetectConfig = 0x28,
+    Ssl = 0x29,
+    HearingAid = 0x2C,
+    AutoAncStrength = 0x2E,
+    HpsGainSwipe = 0x2F,
+    HrmState = 0x30,
+    InCaseToneConfig = 0x31,
+    SiriMultitoneConfig = 0x32,
+    HearingAssistConfig = 0x33,
+    AllowOffOption = 0x34,
+    SleepDetectionConfig = 0x35,
+    AllowAutoConnect = 0x36,
+    StemConfig = 0x39,
+}
+
+impl ControlCommandIdentifiers {
+    fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0x01 => Some(Self::MicMode),
+            0x05 => Some(Self::ButtonSendMode),
+            0x06 => Some(Self::OwnsConnection),
+            0x0A => Some(Self::EarDetectionConfig),
+            0x0D => Some(Self::ListeningMode),
+            0x12 => Some(Self::VoiceTrigger),
+            0x14 => Some(Self::SingleClickMode),
+            0x15 => Some(Self::DoubleClickMode),
+            0x16 => Some(Self::ClickHoldMode),
+            0x17 => Some(Self::DoubleClickInterval),
+            0x18 => Some(Self::ClickHoldInterval),
+            0x1A => Some(Self::ListeningModeConfigs),
+            0x1B => Some(Self::OneBudAncMode),
+            0x1C => Some(Self::CrownRotationDirection),
+            0x1E => Some(Self::AutoAnswerMode),
+            0x1F => Some(Self::ChimeVolume),
+            0x20 => Some(Self::AutomaticConnectionConfig),
+            0x23 => Some(Self::VolumeSwipeInterval),
+            0x24 => Some(Self::CallManagementConfig),
+            0x25 => Some(Self::VolumeSwipeMode),
+            0x26 => Some(Self::AdaptiveVolumeConfig),
+            0x27 => Some(Self::SoftwareMuteConfig),
+            0x28 => Some(Self::ConversationDetectConfig),
+            0x29 => Some(Self::Ssl),
+            0x2C => Some(Self::HearingAid),
+            0x2E => Some(Self::AutoAncStrength),
+            0x2F => Some(Self::HpsGainSwipe),
+            0x30 => Some(Self::HrmState),
+            0x31 => Some(Self::InCaseToneConfig),
+            0x32 => Some(Self::SiriMultitoneConfig),
+            0x33 => Some(Self::HearingAssistConfig),
+            0x34 => Some(Self::AllowOffOption),
+            0x35 => Some(Self::SleepDetectionConfig),
+            0x36 => Some(Self::AllowAutoConnect),
+            0x39 => Some(Self::StemConfig),
+            _ => None,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Hash)]
+pub enum ProximityKeyType {
+    Irk = 0x01,
+    EncKey = 0x04,
+}
+
+impl ProximityKeyType {
+    fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0x01 => Some(Self::Irk),
+            0x04 => Some(Self::EncKey),
+            _ => None,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StemPressType {
+    SinglePress = 0x05,
+    DoublePress = 0x06,
+    TriplePress = 0x07,
+    LongPress = 0x08,
+}
+
+impl StemPressType {
+    fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0x05 => Some(Self::SinglePress),
+            0x06 => Some(Self::DoublePress),
+            0x07 => Some(Self::TriplePress),
+            0x08 => Some(Self::LongPress),
+            _ => None,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StemPressBudType {
+    Left = 0x01,
+    Right = 0x02,
+}
+
+impl StemPressBudType {
+    fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0x01 => Some(Self::Left),
+            0x02 => Some(Self::Right),
+            _ => None,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioSourceType {
+    None = 0x00,
+    Call = 0x01,
+    Media = 0x02,
+}
+
+impl AudioSourceType {
+    fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0x00 => Some(Self::None),
+            0x01 => Some(Self::Call),
+            0x02 => Some(Self::Media),
+            _ => None,
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryComponent {
+    Headphone = 1,
+    Right = 2,
+    Left = 4,
+    Case = 8,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryStatus {
+    Charging = 1,
+    NotCharging = 2,
+    Disconnected = 4,
+}
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EarDetectionStatus {
+    InEar = 0x00,
+    OutOfEar = 0x01,
+    InCase = 0x02,
+    Disconnected = 0x03,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioSource {
+    pub mac: String,
+    pub r#type: AudioSourceType,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatteryInfo {
+    pub component: BatteryComponent,
+    pub level: u8,
+    pub status: BatteryStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedDevice {
+    pub mac: String,
+    pub info1: u8,
+    pub info2: u8,
+    pub r#type: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub enum AACPEvent {
+    BatteryInfo(Vec<BatteryInfo>),
+    ControlCommand(ControlCommandStatus),
+    EarDetection(Vec<EarDetectionStatus>, Vec<EarDetectionStatus>),
+    ConversationalAwareness(u8),
+    Information(AirPodsInformation),
+    ProximityKeys(Vec<(u8, Vec<u8>)>),
+    AudioSource(AudioSource),
+    ConnectedDevices(Vec<ConnectedDevice>, Vec<ConnectedDevice>),
+    OwnershipToFalseRequest,
+    StemPress(StemPressType, StemPressBudType),
+    Disconnected,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AirPodsLEKeys {
+    pub irk: String,
+    pub enc_key: String,
+}
+
+pub struct AACPManagerState {
+    pub sender: Option<mpsc::Sender<Vec<u8>>>,
+    pub control_command_status_list: Vec<ControlCommandStatus>,
+    pub control_command_subscribers:
+        HashMap<ControlCommandIdentifiers, Vec<mpsc::UnboundedSender<Vec<u8>>>>,
+    pub owns: bool,
+    pub old_connected_devices: Vec<ConnectedDevice>,
+    pub connected_devices: Vec<ConnectedDevice>,
+    pub audio_source: Option<AudioSource>,
+    pub battery_info: Vec<BatteryInfo>,
+    pub conversational_awareness_status: u8,
+    pub old_ear_detection_status: Vec<EarDetectionStatus>,
+    pub ear_detection_status: Vec<EarDetectionStatus>,
+    event_tx: Option<mpsc::UnboundedSender<AACPEvent>>,
+    pub devices: HashMap<String, DeviceData>,
+    pub airpods_mac: Option<Address>,
+}
+
+impl AACPManagerState {
+    fn new() -> Self {
+        let devices: HashMap<String, DeviceData> = std::fs::read_to_string(get_devices_path())
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        AACPManagerState {
+            sender: None,
+            control_command_status_list: Vec::new(),
+            control_command_subscribers: HashMap::new(),
+            owns: false,
+            old_connected_devices: Vec::new(),
+            connected_devices: Vec::new(),
+            audio_source: None,
+            battery_info: Vec::new(),
+            conversational_awareness_status: 0,
+            old_ear_detection_status: Vec::new(),
+            ear_detection_status: Vec::new(),
+            event_tx: None,
+            devices,
+            airpods_mac: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct AACPManager {
+    pub state: Arc<Mutex<AACPManagerState>>,
+    tasks: Arc<Mutex<JoinSet<()>>>,
+}
+
+impl AACPManager {
+    pub fn new() -> Self {
+        AACPManager {
+            state: Arc::new(Mutex::new(AACPManagerState::new())),
+            tasks: Arc::new(Mutex::new(JoinSet::new())),
+        }
+    }
+
+    pub async fn connect(&mut self, addr: Address) -> bool {
+        info!("AACPManager connecting to {} on PSM {:#06X}...", addr, PSM);
+        let target_sa = SocketAddr::new(addr, AddressType::BrEdr, PSM);
+
+        {
+            let mut state = self.state.lock().await;
+            state.airpods_mac = Some(addr);
+        }
+
+        let socket = match Socket::new_seq_packet() {
+            Ok(s) => s,
+            Err(e) => {
+                error!("Failed to create L2CAP socket: {}", e);
+                return false;
+            }
+        };
+
+        let seq_packet =
+            match tokio::time::timeout(CONNECT_TIMEOUT, socket.connect(target_sa)).await {
+                Ok(Ok(s)) => Arc::new(s),
+                Ok(Err(e)) => {
+                    error!("L2CAP connect failed: {}", e);
+                    return false;
+                }
+                Err(_) => {
+                    error!("L2CAP connect timed out");
+                    return false;
+                }
+            };
+
+        let start = Instant::now();
+        loop {
+            match seq_packet.peer_addr() {
+                Ok(peer) if peer.cid != 0 => break,
+                Ok(_) => {}
+                Err(e) => {
+                    if e.raw_os_error() == Some(107) {
+                        error!("Peer disconnected during L2CAP connection setup.");
+                        return false;
+                    }
+                    error!("Error getting peer address: {}", e);
+                }
+            }
+            if start.elapsed() >= CONNECT_TIMEOUT {
+                error!("Timed out waiting for L2CAP connection to be fully established.");
+                return false;
+            }
+            sleep(POLL_INTERVAL).await;
+        }
+
+        info!("L2CAP connection established with {}", addr);
+
+        let (tx, rx) = mpsc::channel(128);
+        let manager_clone = self.clone();
+        {
+            let mut state = self.state.lock().await;
+            state.sender = Some(tx);
+        }
+
+        let mut tasks = self.tasks.lock().await;
+        tasks.spawn(recv_thread(manager_clone, seq_packet.clone()));
+        tasks.spawn(send_thread(rx, seq_packet));
+        true
+    }
+
+    pub async fn disconnect(&self) {
+        {
+            let mut state = self.state.lock().await;
+            state.sender = None;
+        }
+        let mut tasks = self.tasks.lock().await;
+        tasks.abort_all();
+    }
+
+    async fn send_packet(&self, data: &[u8]) -> Result<()> {
+        let sender = {
+            let state = self.state.lock().await;
+            state.sender.clone()
+        };
+        if let Some(sender) = sender {
+            sender.send(data.to_vec()).await.map_err(|e| {
+                error!("Failed to send packet to channel: {}", e);
+                Error::from(std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    "L2CAP send channel closed",
+                ))
+            })
+        } else {
+            Err(Error::from(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "L2CAP stream not connected",
+            )))
+        }
+    }
+
+    async fn send_data_packet(&self, data: &[u8]) -> Result<()> {
+        let packet = [HEADER_BYTES.as_slice(), data].concat();
+        self.send_packet(&packet).await
+    }
+
+    pub async fn set_event_channel(&self, tx: mpsc::UnboundedSender<AACPEvent>) {
+        let mut state = self.state.lock().await;
+        state.event_tx = Some(tx);
+    }
+
+    pub async fn subscribe_to_control_command(
+        &self,
+        identifier: ControlCommandIdentifiers,
+        tx: mpsc::UnboundedSender<Vec<u8>>,
+    ) {
+        let mut state = self.state.lock().await;
+        state
+            .control_command_subscribers
+            .entry(identifier)
+            .or_default()
+            .push(tx);
+        if let Some(status) = state
+            .control_command_status_list
+            .iter()
+            .find(|s| s.identifier == identifier)
+        {
+            let value = status.value.clone();
+            if let Some(subs) = state.control_command_subscribers.get(&identifier) {
+                if let Some(last) = subs.last() {
+                    let _ = last.send(value);
+                }
+            }
+        }
+    }
+
+    pub async fn receive_packet(&self, packet: &[u8]) {
+        if !packet.starts_with(&HEADER_BYTES) || packet.len() < 5 {
+            debug!("Ignoring unexpected packet: {}", hex::encode(packet));
+            return;
+        }
+
+        let opcode = packet[4];
+        let payload = &packet[4..];
+
+        match opcode {
+            opcodes::BATTERY_INFO => {
+                if payload.len() < 3 {
+                    error!("Battery Info packet too short: {}", hex::encode(payload));
+                    return;
+                }
+                let count = payload[2] as usize;
+                if payload.len() < 3 + count * 5 {
+                    error!(
+                        "Battery Info packet length mismatch: {}",
+                        hex::encode(payload)
+                    );
+                    return;
+                }
+                let mut batteries = Vec::with_capacity(count);
+                for i in 0..count {
+                    let base_index = 3 + i * 5;
+                    let component = match payload[base_index] {
+                        0x01 => BatteryComponent::Headphone,
+                        0x02 => BatteryComponent::Right,
+                        0x04 => BatteryComponent::Left,
+                        0x08 => BatteryComponent::Case,
+                        other => {
+                            debug!("Unknown battery component: {:#04x}", other);
+                            continue;
+                        }
+                    };
+                    let status = match payload[base_index + 3] {
+                        0x01 => BatteryStatus::Charging,
+                        0x02 => BatteryStatus::NotCharging,
+                        0x04 => BatteryStatus::Disconnected,
+                        other => {
+                            debug!("Unknown battery status: {:#04x}", other);
+                            continue;
+                        }
+                    };
+                    batteries.push(BatteryInfo {
+                        component,
+                        level: payload[base_index + 2],
+                        status,
+                    });
+                }
+                let mut state = self.state.lock().await;
+                state.battery_info = batteries.clone();
+                if let Some(ref tx) = state.event_tx {
+                    let _ = tx.send(AACPEvent::BatteryInfo(batteries));
+                }
+                info!("Received Battery Info: {:?}", state.battery_info);
+            }
+            opcodes::CONTROL_COMMAND => {
+                if payload.len() < 7 {
+                    error!("Control Command packet too short: {}", hex::encode(payload));
+                    return;
+                }
+                let identifier_byte = payload[2];
+                let value_bytes = &payload[3..7];
+                let last_non_zero = value_bytes.iter().rposition(|&b| b != 0);
+                let value = match last_non_zero {
+                    Some(i) => value_bytes[..=i].to_vec(),
+                    None => vec![0],
+                };
+
+                if let Some(identifier) = ControlCommandIdentifiers::from_u8(identifier_byte) {
+                    let status = ControlCommandStatus {
+                        identifier,
+                        value: value.clone(),
+                    };
+                    let mut state = self.state.lock().await;
+                    if let Some(existing) = state
+                        .control_command_status_list
+                        .iter_mut()
+                        .find(|s| s.identifier == identifier)
+                    {
+                        existing.value = value.clone();
+                    } else {
+                        state.control_command_status_list.push(status.clone());
+                    }
+                    if identifier == ControlCommandIdentifiers::OwnsConnection {
+                        state.owns = value_bytes[0] != 0;
+                    }
+                    if let Some(subscribers) = state.control_command_subscribers.get(&identifier) {
+                        for sub in subscribers {
+                            let _ = sub.send(value.clone());
+                        }
+                    }
+                    if let Some(ref tx) = state.event_tx {
+                        let _ = tx.send(AACPEvent::ControlCommand(status));
+                    }
+                    debug!(
+                        "Received Control Command: {:?}, value: {}",
+                        identifier,
+                        hex::encode(&value)
+                    );
+                } else {
+                    debug!(
+                        "Unknown Control Command identifier: {:#04x}",
+                        identifier_byte
+                    );
+                }
+            }
+            opcodes::EAR_DETECTION => {
+                if packet.len() < 8 {
+                    error!("Ear Detection packet too short: {}", hex::encode(packet));
+                    return;
+                }
+                let parse_status = |b: u8| match b {
+                    0x00 => EarDetectionStatus::InEar,
+                    0x01 => EarDetectionStatus::OutOfEar,
+                    0x02 => EarDetectionStatus::InCase,
+                    0x03 => EarDetectionStatus::Disconnected,
+                    _ => EarDetectionStatus::OutOfEar,
+                };
+                let statuses = vec![parse_status(packet[6]), parse_status(packet[7])];
+                let mut state = self.state.lock().await;
+                state.old_ear_detection_status = state.ear_detection_status.clone();
+                state.ear_detection_status = statuses.clone();
+
+                if let Some(ref tx) = state.event_tx {
+                    let _ = tx.send(AACPEvent::EarDetection(
+                        state.old_ear_detection_status.clone(),
+                        statuses,
+                    ));
+                }
+                info!("Received Ear Detection: {:?}", state.ear_detection_status);
+            }
+            opcodes::CONVERSATION_AWARENESS => {
+                if packet.len() == 10 {
+                    let status = packet[9];
+                    let mut state = self.state.lock().await;
+                    state.conversational_awareness_status = status;
+                    if let Some(ref tx) = state.event_tx {
+                        let _ = tx.send(AACPEvent::ConversationalAwareness(status));
+                    }
+                    info!("Received Conversation Awareness: {}", status);
+                }
+            }
+            opcodes::INFORMATION => {
+                if payload.len() < 6 {
+                    error!("Information packet too short: {}", hex::encode(payload));
+                    return;
+                }
+                let data = &payload[4..];
+                let mut index = 0;
+                while index < data.len() && data[index] != 0x00 {
+                    index += 1;
+                }
+                let mut strings = Vec::new();
+                while index < data.len() {
+                    while index < data.len() && data[index] == 0x00 {
+                        index += 1;
+                    }
+                    if index >= data.len() {
+                        break;
+                    }
+                    let start = index;
+                    while index < data.len() && data[index] != 0x00 {
+                        index += 1;
+                    }
+                    if let Ok(s) = std::str::from_utf8(&data[start..index]) {
+                        strings.push(s.to_string());
+                    }
+                }
+                if !strings.is_empty() {
+                    strings.remove(0);
+                }
+                let mut info = AirPodsInformation {
+                    name: strings.first().cloned().unwrap_or_default(),
+                    model_number: strings.get(1).cloned().unwrap_or_default(),
+                    manufacturer: strings.get(2).cloned().unwrap_or_default(),
+                    serial_number: strings.get(3).cloned().unwrap_or_default(),
+                    version1: strings.get(4).cloned().unwrap_or_default(),
+                    version2: strings.get(5).cloned().unwrap_or_default(),
+                    hardware_revision: strings.get(6).cloned().unwrap_or_default(),
+                    updater_identifier: strings.get(7).cloned().unwrap_or_default(),
+                    left_serial_number: strings.get(8).cloned().unwrap_or_default(),
+                    right_serial_number: strings.get(9).cloned().unwrap_or_default(),
+                    version3: strings.get(10).cloned().unwrap_or_default(),
+                    le_keys: AirPodsLEKeys::default(),
+                };
+
+                let json_to_save = {
+                    let mut state = self.state.lock().await;
+                    if let Some(mac) = state.airpods_mac {
+                        let mac_str = mac.to_string();
+                        if let Some(existing) = state.devices.get(&mac_str) {
+                            if let Some(DeviceInformation::AirPods(existing_info)) =
+                                &existing.information
+                            {
+                                info.le_keys = existing_info.le_keys.clone();
+                            }
+                        }
+                        let entry = state.devices.entry(mac_str.clone()).or_insert(DeviceData {
+                            name: if info.name.is_empty() {
+                                mac_str.clone()
+                            } else {
+                                info.name.clone()
+                            },
+                            type_: DeviceType::AirPods,
+                            information: None,
+                        });
+                        if !info.name.is_empty() {
+                            entry.name = info.name.clone();
+                        }
+                        entry.information = Some(DeviceInformation::AirPods(info.clone()));
+                    }
+                    if let Some(ref tx) = state.event_tx {
+                        let _ = tx.send(AACPEvent::Information(info.clone()));
+                    }
+                    serde_json::to_string_pretty(&state.devices).ok()
+                };
+
+                if let Some(json) = json_to_save {
+                    let path = get_devices_path();
+                    if let Some(parent) = path.parent() {
+                        let _ = tokio::fs::create_dir_all(parent).await;
+                    }
+                    if let Err(e) = tokio::fs::write(&path, json).await {
+                        error!("Failed to save devices: {}", e);
+                    }
+                }
+                info!(
+                    "Received AirPods Information: name='{}', model='{}'",
+                    info.name, info.model_number
+                );
+            }
+            opcodes::PROXIMITY_KEYS_RSP => {
+                if payload.len() < 4 {
+                    error!("Proximity Keys Response too short: {}", hex::encode(payload));
+                    return;
+                }
+                let key_count = payload[2] as usize;
+                let mut offset = 3;
+                let mut keys = Vec::new();
+                for _ in 0..key_count {
+                    if offset + 3 >= payload.len() {
+                        return;
+                    }
+                    let key_type = payload[offset];
+                    let key_length = payload[offset + 2] as usize;
+                    offset += 4;
+                    if offset + key_length > payload.len() {
+                        return;
+                    }
+                    keys.push((key_type, payload[offset..offset + key_length].to_vec()));
+                    offset += key_length;
+                }
+
+                let json_to_save = {
+                    let mut state = self.state.lock().await;
+                    for (key_type, key_data) in &keys {
+                        if let (Some(kt), Some(mac)) =
+                            (ProximityKeyType::from_u8(*key_type), state.airpods_mac)
+                        {
+                            let mac_str = mac.to_string();
+                            let device_data =
+                                state.devices.entry(mac_str.clone()).or_insert(DeviceData {
+                                    name: mac_str.clone(),
+                                    type_: DeviceType::AirPods,
+                                    information: Some(DeviceInformation::AirPods(
+                                        AirPodsInformation::default(),
+                                    )),
+                                });
+                            if device_data.information.is_none() {
+                                device_data.information =
+                                    Some(DeviceInformation::AirPods(AirPodsInformation::default()));
+                            }
+                            if let Some(DeviceInformation::AirPods(info)) =
+                                device_data.information.as_mut()
+                            {
+                                match kt {
+                                    ProximityKeyType::Irk => info.le_keys.irk = hex::encode(key_data),
+                                    ProximityKeyType::EncKey => {
+                                        info.le_keys.enc_key = hex::encode(key_data)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(ref tx) = state.event_tx {
+                        let _ = tx.send(AACPEvent::ProximityKeys(keys));
+                    }
+                    serde_json::to_string_pretty(&state.devices).ok()
+                };
+
+                if let Some(json) = json_to_save {
+                    let path = get_devices_path();
+                    if let Some(parent) = path.parent() {
+                        let _ = tokio::fs::create_dir_all(parent).await;
+                    }
+                    let _ = tokio::fs::write(&path, json).await;
+                }
+            }
+            opcodes::STEM_PRESS => {
+                if payload.len() < 4 {
+                    return;
+                }
+                if let (Some(press), Some(bud)) = (
+                    StemPressType::from_u8(payload[2]),
+                    StemPressBudType::from_u8(payload[3]),
+                ) {
+                    let state = self.state.lock().await;
+                    if let Some(ref tx) = state.event_tx {
+                        let _ = tx.send(AACPEvent::StemPress(press, bud));
+                    }
+                }
+            }
+            opcodes::AUDIO_SOURCE => {
+                if payload.len() < 9 {
+                    return;
+                }
+                let mac = format!(
+                    "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                    payload[7], payload[6], payload[5], payload[4], payload[3], payload[2]
+                );
+                let typ = AudioSourceType::from_u8(payload[8]).unwrap_or(AudioSourceType::None);
+                let audio_source = AudioSource { mac, r#type: typ };
+                let mut state = self.state.lock().await;
+                state.audio_source = Some(audio_source.clone());
+                if let Some(ref tx) = state.event_tx {
+                    let _ = tx.send(AACPEvent::AudioSource(audio_source));
+                }
+            }
+            opcodes::CONNECTED_DEVICES => {
+                if payload.len() < 3 {
+                    return;
+                }
+                let count = payload[2] as usize;
+                if payload.len() < 5 + count * 8 {
+                    return;
+                }
+                let mut devices = Vec::with_capacity(count);
+                for i in 0..count {
+                    let base = 5 + i * 8;
+                    let mac = format!(
+                        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+                        payload[base],
+                        payload[base + 1],
+                        payload[base + 2],
+                        payload[base + 3],
+                        payload[base + 4],
+                        payload[base + 5]
+                    );
+                    devices.push(ConnectedDevice {
+                        mac,
+                        info1: payload[base + 6],
+                        info2: payload[base + 7],
+                        r#type: None,
+                    });
+                }
+                let mut state = self.state.lock().await;
+                state.old_connected_devices = state.connected_devices.clone();
+                state.connected_devices = devices.clone();
+                if let Some(ref tx) = state.event_tx {
+                    let _ = tx.send(AACPEvent::ConnectedDevices(
+                        state.old_connected_devices.clone(),
+                        devices,
+                    ));
+                }
+            }
+            opcodes::SMART_ROUTING_RESP => {
+                let packet_string = String::from_utf8_lossy(&payload[2..]);
+                debug!("Received Smart Routing Response: {}", packet_string);
+                if packet_string.contains("SetOwnershipToFalse") {
+                    if let Some(ref tx) = self.state.lock().await.event_tx {
+                        let _ = tx.send(AACPEvent::OwnershipToFalseRequest);
+                    }
+                }
+            }
+            opcodes::EQ_DATA => {
+                debug!("Received EQ Data");
+            }
+            _ => debug!("Received unhandled packet opcode {:#04x}", opcode),
+        }
+    }
+
+    pub async fn send_notification_request(&self) -> Result<()> {
+        let packet = [opcodes::REQUEST_NOTIFICATIONS, 0x00, 0xFF, 0xFF, 0xFF, 0xFF];
+        self.send_data_packet(&packet).await
+    }
+
+    pub async fn send_set_feature_flags_packet(&self) -> Result<()> {
+        let packet = [
+            opcodes::SET_FEATURE_FLAGS,
+            0x00,
+            0xFF,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+        ];
+        self.send_data_packet(&packet).await
+    }
+
+    pub async fn send_handshake(&self) -> Result<()> {
+        let packet = [
+            0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        self.send_packet(&packet).await
+    }
+
+    pub async fn send_proximity_keys_request(
+        &self,
+        key_types: Vec<ProximityKeyType>,
+    ) -> Result<()> {
+        let mask = key_types.iter().fold(0u8, |acc, kt| acc | (*kt as u8));
+        let packet = [opcodes::PROXIMITY_KEYS_REQ, 0x00, mask, 0x00];
+        self.send_data_packet(&packet).await
+    }
+
+    pub async fn send_rename_packet(&self, name: &str) -> Result<()> {
+        let name_bytes = name.as_bytes();
+        let size = name_bytes.len().min(u8::MAX as usize);
+        let mut packet = Vec::with_capacity(5 + size);
+        packet.push(opcodes::RENAME);
+        packet.push(0x00);
+        packet.push(0x01);
+        packet.push(size as u8);
+        packet.push(0x00);
+        packet.extend_from_slice(&name_bytes[..size]);
+        self.send_data_packet(&packet).await
+    }
+
+    pub async fn send_control_command(
+        &self,
+        identifier: ControlCommandIdentifiers,
+        value: &[u8],
+    ) -> Result<()> {
+        let mut packet = Vec::with_capacity(7);
+        packet.push(opcodes::CONTROL_COMMAND);
+        packet.push(0x00);
+        packet.push(identifier as u8);
+        for i in 0..4 {
+            packet.push(value.get(i).copied().unwrap_or(0));
+        }
+        self.send_data_packet(&packet).await
+    }
+
+    pub async fn send_media_information_new_device(
+        &self,
+        self_mac_address: &str,
+        target_mac_address: &str,
+    ) -> Result<()> {
+        let Some(target_mac_bytes) = parse_mac_reversed(target_mac_address) else {
+            return Ok(());
+        };
+        let opcode = [opcodes::SMART_ROUTING, 0x00];
+        let mut buffer = Vec::with_capacity(112);
+        buffer.extend_from_slice(&target_mac_bytes);
+        buffer.extend_from_slice(&[0x68, 0x00, 0x01, 0xE5, 0x4A]);
+        buffer.extend_from_slice(b"playingApp");
+        buffer.push(0x42);
+        buffer.extend_from_slice(b"NA");
+        buffer.push(0x52);
+        buffer.extend_from_slice(b"hostStreamingState");
+        buffer.push(0x42);
+        buffer.extend_from_slice(b"NO");
+        buffer.push(0x49);
+        buffer.extend_from_slice(b"btAddress");
+        buffer.push(0x51);
+        buffer.extend_from_slice(self_mac_address.as_bytes());
+        buffer.push(0x46);
+        buffer.extend_from_slice(b"btName");
+        buffer.push(0x43);
+        buffer.extend_from_slice(b"Mac");
+        buffer.push(0x58);
+        buffer.extend_from_slice(b"otherDevice");
+        buffer.extend_from_slice(b"AudioCategory");
+        buffer.extend_from_slice(&[0x30, 0x64]);
+
+        let packet = [opcode.as_slice(), buffer.as_slice()].concat();
+        self.send_data_packet(&packet).await
+    }
+
+    pub async fn send_hijack_request(&self, target_mac_address: &str) -> Result<()> {
+        let Some(target_mac_bytes) = parse_mac_reversed(target_mac_address) else {
+            return Ok(());
+        };
+        let opcode = [opcodes::SMART_ROUTING, 0x00];
+        let mut buffer = Vec::with_capacity(106);
+        buffer.extend_from_slice(&target_mac_bytes);
+        buffer.extend_from_slice(&[0x62, 0x00, 0x01, 0xE5, 0x4A]);
+        buffer.extend_from_slice(b"localscore");
+        buffer.extend_from_slice(&[0x30, 0x64, 0x46]);
+        buffer.extend_from_slice(b"reason");
+        buffer.push(0x48);
+        buffer.extend_from_slice(b"Hijackv2");
+        buffer.push(0x51);
+        buffer.extend_from_slice(b"audioRoutingScore");
+        buffer.extend_from_slice(&[0x31, 0x2D, 0x01, 0x5F]);
+        buffer.extend_from_slice(b"audioRoutingSetOwnershipToFalse");
+        buffer.push(0x01);
+        buffer.push(0x4B);
+        buffer.extend_from_slice(b"remotescore");
+        buffer.push(0xA5);
+
+        while buffer.len() < 106 {
+            buffer.push(0x00);
+        }
+
+        let packet = [opcode.as_slice(), buffer.as_slice()].concat();
+        self.send_data_packet(&packet).await
+    }
+
+    pub async fn send_media_information(
+        &self,
+        self_mac_address: &str,
+        target_mac_address: &str,
+        streaming_state: bool,
+    ) -> Result<()> {
+        let Some(target_mac_bytes) = parse_mac_reversed(target_mac_address) else {
+            return Ok(());
+        };
+        let opcode = [opcodes::SMART_ROUTING, 0x00];
+        let mut buffer = Vec::with_capacity(138);
+        buffer.extend_from_slice(&target_mac_bytes);
+        buffer.extend_from_slice(&[0x82, 0x00, 0x01, 0xE5, 0x4A]);
+        buffer.extend_from_slice(b"PlayingApp");
+        buffer.push(0x56);
+        buffer.extend_from_slice(b"com.google.ios.youtube");
+        buffer.push(0x52);
+        buffer.extend_from_slice(b"HostStreamingState");
+        buffer.push(0x42);
+        buffer.extend_from_slice(if streaming_state { b"YES" } else { b"NO" });
+        buffer.push(0x49);
+        buffer.extend_from_slice(b"btAddress");
+        buffer.push(0x51);
+        buffer.extend_from_slice(self_mac_address.as_bytes());
+        buffer.extend_from_slice(b"btName");
+        buffer.push(0x43);
+        buffer.extend_from_slice(b"Mac");
+        buffer.push(0x58);
+        buffer.extend_from_slice(b"otherDevice");
+        buffer.extend_from_slice(b"AudioCategory");
+        buffer.extend_from_slice(&[0x31, 0x2D, 0x01]);
+
+        while buffer.len() < 138 {
+            buffer.push(0x00);
+        }
+        let packet = [opcode.as_slice(), buffer.as_slice()].concat();
+        self.send_data_packet(&packet).await
+    }
+
+    pub async fn send_smart_routing_show_ui(&self, target_mac_address: &str) -> Result<()> {
+        let Some(target_mac_bytes) = parse_mac_reversed(target_mac_address) else {
+            return Ok(());
+        };
+        let opcode = [opcodes::SMART_ROUTING, 0x00];
+        let mut buffer = Vec::with_capacity(134);
+        buffer.extend_from_slice(&target_mac_bytes);
+        buffer.extend_from_slice(&[0x7E, 0x00, 0x01, 0xE6, 0x5B]);
+        buffer.extend_from_slice(b"SmartRoutingKeyShowNearbyUI");
+        buffer.push(0x01);
+        buffer.push(0x4A);
+        buffer.extend_from_slice(b"localscore");
+        buffer.extend_from_slice(&[0x31, 0x2D, 0x01, 0x46]);
+        buffer.extend_from_slice(b"reasonHhijackv2");
+        buffer.push(0x51);
+        buffer.extend_from_slice(b"audioRoutingScore");
+        buffer.push(0xA2);
+        buffer.push(0x5F);
+        buffer.extend_from_slice(b"audioRoutingSetOwnershipToFalse");
+        buffer.push(0x01);
+        buffer.push(0x4B);
+        buffer.extend_from_slice(b"remotescore");
+        buffer.push(0xA2);
+
+        while buffer.len() < 134 {
+            buffer.push(0x00);
+        }
+
+        let packet = [opcode.as_slice(), buffer.as_slice()].concat();
+        self.send_data_packet(&packet).await
+    }
+
+    pub async fn send_add_tipi_device(
+        &self,
+        self_mac_address: &str,
+        target_mac_address: &str,
+    ) -> Result<()> {
+        let Some(target_mac_bytes) = parse_mac_reversed(target_mac_address) else {
+            return Ok(());
+        };
+        let opcode = [opcodes::SMART_ROUTING, 0x00];
+        let mut buffer = Vec::with_capacity(86);
+        buffer.extend_from_slice(&target_mac_bytes);
+        buffer.extend_from_slice(&[0x4E, 0x00, 0x01, 0xE5, 0x48, 0x69]);
+        buffer.extend_from_slice(b"idleTime");
+        buffer.extend_from_slice(&[0x08, 0x47]);
+        buffer.extend_from_slice(b"newTipi");
+        buffer.extend_from_slice(&[0x01, 0x49]);
+        buffer.extend_from_slice(b"btAddress");
+        buffer.push(0x51);
+        buffer.extend_from_slice(self_mac_address.as_bytes());
+        buffer.push(0x46);
+        buffer.extend_from_slice(b"btName");
+        buffer.push(0x43);
+        buffer.extend_from_slice(b"Mac");
+        buffer.push(0x50);
+        buffer.extend_from_slice(b"nearbyAudioScore");
+        buffer.push(0x0E);
+
+        let packet = [opcode.as_slice(), buffer.as_slice()].concat();
+        self.send_data_packet(&packet).await
+    }
+
+    pub async fn send_some_packet(&self) -> Result<()> {
+        self.send_data_packet(&[0x29, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF])
+            .await
+    }
+}
+
+fn parse_mac_reversed(mac: &str) -> Option<Vec<u8>> {
+    let bytes: Option<Vec<u8>> = mac
+        .split(':')
+        .map(|s| u8::from_str_radix(s, 16).ok())
+        .collect();
+    bytes.filter(|b| b.len() == 6).map(|mut b| {
+        b.reverse();
+        b
+    })
+}
+
+async fn recv_thread(manager: AACPManager, sp: Arc<SeqPacket>) {
+    let mut buf = vec![0u8; 1024];
+    loop {
+        match sp.recv(&mut buf).await {
+            Ok(0) => {
+                info!("L2CAP peer closed the connection.");
+                break;
+            }
+            Ok(n) => {
+                let data = &buf[..n];
+                debug!("Received {} bytes: {}", n, hex::encode(data));
+                manager.receive_packet(data).await;
+            }
+            Err(e) => {
+                debug!("L2CAP read error: {}", e);
+                break;
+            }
+        }
+    }
+    let mut state = manager.state.lock().await;
+    state.sender = None;
+    state.owns = false;
+    state.connected_devices.clear();
+    state.control_command_status_list.clear();
+    if let Some(ref tx) = state.event_tx {
+        let _ = tx.send(AACPEvent::Disconnected);
+    }
+}
+
+async fn send_thread(mut rx: mpsc::Receiver<Vec<u8>>, sp: Arc<SeqPacket>) {
+    while let Some(data) = rx.recv().await {
+        let mut attempts = 0;
+        loop {
+            match sp.send(&data).await {
+                Ok(_) => {
+                    debug!("Sent {} bytes: {}", data.len(), hex::encode(&data));
+                    break;
+                }
+                Err(e) if e.raw_os_error() == Some(107) && attempts < 10 => {
+                    attempts += 1;
+                    sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => {
+                    error!("Failed to send L2CAP data: {}", e);
+                    return;
+                }
+            }
+        }
+    }
+    debug!("L2CAP send thread finished.");
+}

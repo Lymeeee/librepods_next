@@ -666,3 +666,10 @@ result-*
 
 # direnv
 .direnv
+
+# LibrePods NEXT build outputs & script exceptions
+out-rpm/
+out-deb/
+daemon/target/
+!packaging/*.sh
+!.github/workflows/*.yml

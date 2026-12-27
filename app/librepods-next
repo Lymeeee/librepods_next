@@ -1,0 +1,963 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""LibrePods NEXT — Native GTK4 + Libadwaita control center for AirPods."""
+
+import json
+import locale
+import math
+import subprocess
+import sys
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+gi.require_version("Gdk", "4.0")
+
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+
+APP_ID = "cn.lyme.LibrePodsNext"
+DBUS_NAME = "cn.lyme.LibrePodsNext.Daemon"
+DBUS_PATH = "/cn/lyme/LibrePodsNext/Daemon"
+DBUS_IFACE = "cn.lyme.LibrePodsNext.Daemon"
+
+MODE_OFF = 1
+MODE_ANC = 2
+MODE_TRANSPARENCY = 3
+MODE_ADAPTIVE = 4
+
+CYCLE_OFF = 0x01
+CYCLE_ANC = 0x02
+CYCLE_TRANSPARENCY = 0x04
+CYCLE_ADAPTIVE = 0x08
+
+_LANG = (locale.getlocale()[0] or GLib.get_language_names()[0] or "").lower()
+IS_ZH = _LANG.startswith("zh")
+
+
+def tr(zh: str, en: str) -> str:
+    return zh if IS_ZH else en
+
+
+EAR_STATUS_LABELS = {
+    "in_ear": tr("佩戴中", "In Ear"),
+    "out_of_ear": tr("已摘下", "Out of Ear"),
+    "in_case": tr("在盒内", "In Case"),
+    "disconnected": tr("未连接", "Disconnected"),
+    "unknown": "--",
+}
+
+
+APP_CSS = """
+.battery-hero-card {
+    padding: 18px 14px;
+}
+
+.battery-tile-caption {
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.battery-tile-sub {
+    font-size: 11px;
+    opacity: 0.68;
+}
+
+.battery-tile-dim {
+    opacity: 0.45;
+}
+
+.mode-segmented button {
+    min-height: 36px;
+    font-weight: 600;
+}
+
+.cycle-chip-row {
+    padding-top: 4px;
+    padding-bottom: 4px;
+}
+
+.cycle-chip {
+    min-height: 30px;
+    padding: 2px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.slider-value-label {
+    min-width: 42px;
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    opacity: 0.8;
+}
+"""
+
+
+def make_switch_row(title: str, subtitle: str = "", on_toggled=None):
+    """Creates an Adw.SwitchRow (Libadwaita >=1.4) with fallback for older Debian."""
+    if hasattr(Adw, "SwitchRow"):
+        row = Adw.SwitchRow(title=title, subtitle=subtitle)
+        if on_toggled is not None:
+            row.connect("notify::active", lambda r, _pspec: on_toggled(r.get_active()))
+        return row, (lambda val: row.set_active(bool(val))), (lambda: row.get_active())
+
+    row = Adw.ActionRow(title=title, subtitle=subtitle)
+    sw = Gtk.Switch(valign=Gtk.Align.CENTER)
+    row.add_suffix(sw)
+    row.set_activatable_widget(sw)
+    if on_toggled is not None:
+        sw.connect("notify::active", lambda s, _pspec: on_toggled(s.get_active()))
+    return row, (lambda val: sw.set_active(bool(val))), (lambda: sw.get_active())
+
+
+class BatteryRingTile(Gtk.Box):
+    """GNOME-styled circular battery ring tile drawn with Cairo."""
+
+    def __init__(self, title: str, size: int = 72):
+        super().__init__(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=6,
+            hexpand=True,
+            halign=Gtk.Align.FILL,
+        )
+        self._base_title = title
+        self._level = -1
+        self._charging = False
+        self._disconnected = True
+
+        self._area = Gtk.DrawingArea()
+        self._area.set_content_width(size)
+        self._area.set_content_height(size)
+        self._area.set_halign(Gtk.Align.CENTER)
+        self._area.set_draw_func(self._on_draw)
+
+        self._title_label = Gtk.Label(label=title, css_classes=["battery-tile-caption"])
+        self._sub_label = Gtk.Label(label="--", css_classes=["battery-tile-sub"])
+
+        self.append(self._area)
+        self.append(self._title_label)
+        self.append(self._sub_label)
+        Adw.StyleManager.get_default().connect("notify::dark", lambda *_: self._area.queue_draw())
+
+    def update_state(self, data: dict | None, ear_hint: str | None = None):
+        disconnected = not data or data.get("disconnected", True) or data.get("level", -1) < 0
+        self._disconnected = disconnected
+        self._level = -1 if disconnected else int(data.get("level", 0))
+        self._charging = (not disconnected) and bool(data.get("charging", False))
+
+        if disconnected:
+            self.add_css_class("battery-tile-dim")
+            self._title_label.set_label(self._base_title)
+            self._sub_label.set_label(tr("未连接", "Disconnected"))
+        else:
+            self.remove_css_class("battery-tile-dim")
+            self._title_label.set_label(
+                f"{self._base_title} ⚡" if self._charging else self._base_title
+            )
+            if self._charging:
+                self._sub_label.set_label(tr("充电中", "Charging"))
+            elif ear_hint and ear_hint in EAR_STATUS_LABELS and ear_hint != "unknown":
+                self._sub_label.set_label(EAR_STATUS_LABELS[ear_hint])
+            else:
+                self._sub_label.set_label(tr("使用中", "Active"))
+
+        self._area.queue_draw()
+
+    def _on_draw(self, area: Gtk.DrawingArea, cr: cairo.Context, width: int, height: int):
+        size = min(width, height)
+        if size <= 0:
+            return
+        cx = width / 2.0
+        cy = height / 2.0
+        stroke = max(4.0, size * 0.105)
+        radius = (size - stroke) / 2.0 - 2.0
+
+        is_dark = Adw.StyleManager.get_default().get_dark()
+        fg = (1.0, 1.0, 1.0) if is_dark else (0.12, 0.12, 0.14)
+
+        # Track ring
+        cr.set_line_width(stroke)
+        cr.set_source_rgba(fg[0], fg[1], fg[2], 0.14 if self._disconnected else 0.18)
+        cr.arc(cx, cy, radius, 0, 2.0 * math.pi)
+        cr.stroke()
+
+        # Progress arc
+        if not self._disconnected and self._level >= 0:
+            clamped = max(0, min(100, self._level))
+            frac = clamped / 100.0
+            if self._charging:
+                cr.set_source_rgba(0.20, 0.82, 0.48, 1.0)  # Adwaita green
+            elif clamped <= 10:
+                cr.set_source_rgba(0.88, 0.11, 0.14, 1.0)  # Adwaita red
+            elif clamped <= 20:
+                cr.set_source_rgba(0.90, 0.65, 0.04, 1.0)  # Adwaita amber
+            else:
+                cr.set_source_rgba(0.21, 0.52, 0.89, 1.0)  # Adwaita accent blue
+
+            if frac > 0:
+                cr.set_line_cap(cairo.LINE_CAP_ROUND)
+                cr.set_line_width(stroke)
+                start = -math.pi / 2.0
+                end = start + 2.0 * math.pi * frac
+                cr.arc(cx, cy, radius, start, end)
+                cr.stroke()
+
+        # Centered percentage text
+        text = "--" if self._disconnected or self._level < 0 else f"{self._level}%"
+        cr.set_source_rgba(fg[0], fg[1], fg[2], 0.55 if self._disconnected else 0.92)
+        cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+        cr.set_font_size(size * 0.23)
+        ext = cr.text_extents(text)
+        cr.move_to(cx - ext.width / 2.0 - ext.x_bearing, cy - ext.height / 2.0 - ext.y_bearing)
+        cr.show_text(text)
+
+
+class LibrePodsWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application):
+        super().__init__(application=app, title="LibrePods NEXT")
+        self.set_default_size(468, 760)
+        self.set_size_request(360, 520)
+
+        self._state: dict = {}
+        self._daemon_present = False
+        self._syncing = False
+        self._adaptive_debounce_id = 0
+        self._chime_debounce_id = 0
+        self._watch_id = 0
+        self._signal_sub_id = 0
+
+        self._build_ui()
+        self._start_dbus_watch()
+        self.connect("destroy", self._on_destroy)
+
+    def _build_ui(self):
+        self._toast_overlay = Adw.ToastOverlay()
+
+        header = Adw.HeaderBar()
+        self._window_title = Adw.WindowTitle(
+            title="LibrePods NEXT",
+            subtitle=tr("等待连接", "Waiting for AirPods"),
+        )
+        header.set_title_widget(self._window_title)
+
+        menu_model = Gio.Menu()
+        menu_model.append(tr("关于 LibrePods NEXT", "About LibrePods NEXT"), "app.about")
+        menu_btn = Gtk.MenuButton(
+            icon_name="open-menu-symbolic",
+            menu_model=menu_model,
+            tooltip_text=tr("主菜单", "Main Menu"),
+        )
+        header.pack_end(menu_btn)
+
+        self._stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
+        self._stack.add_named(self._build_daemon_offline_page(), "daemon-offline")
+        self._stack.add_named(self._build_disconnected_page(), "disconnected")
+        self._stack.add_named(self._build_connected_page(), "connected")
+        self._stack.set_visible_child_name("daemon-offline")
+
+        if hasattr(Adw, "ToolbarView"):
+            toolbar = Adw.ToolbarView()
+            toolbar.add_top_bar(header)
+            toolbar.set_content(self._stack)
+            self._toast_overlay.set_child(toolbar)
+        else:
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            outer.append(header)
+            self._stack.set_vexpand(True)
+            outer.append(self._stack)
+            self._toast_overlay.set_child(outer)
+
+        self.set_content(self._toast_overlay)
+
+    def _build_daemon_offline_page(self) -> Gtk.Widget:
+        page = Adw.StatusPage(
+            icon_name="bluetooth-disabled-symbolic",
+            title=tr("后台服务未运行", "Daemon Not Running"),
+            description=tr(
+                "未检测到 librepods-next-daemon 会话服务。点击下方按钮立即启动后台服务。",
+                "librepods-next-daemon is not active on the session bus.",
+            ),
+        )
+        btn = Gtk.Button(
+            label=tr("启动后台服务", "Start Background Service"),
+            halign=Gtk.Align.CENTER,
+            css_classes=["suggested-action", "pill"],
+        )
+        btn.connect("clicked", self._on_start_daemon_clicked)
+        page.set_child(btn)
+        return page
+
+    def _build_disconnected_page(self) -> Gtk.Widget:
+        page = Adw.StatusPage(
+            icon_name="audio-headphones-symbolic",
+            title=tr("未连接 AirPods", "No AirPods Connected"),
+            description=tr(
+                "连接你的 AirPods 后，这里将自动显示电量、降噪模式以及全部高级参数。",
+                "Connect your AirPods via Bluetooth to view battery and configure all settings.",
+            ),
+        )
+        btn = Gtk.Button(
+            label=tr("打开蓝牙设置", "Open Bluetooth Settings"),
+            halign=Gtk.Align.CENTER,
+            css_classes=["pill"],
+        )
+        btn.connect("clicked", self._on_open_bt_settings)
+        page.set_child(btn)
+        return page
+
+    def _build_connected_page(self) -> Gtk.Widget:
+        page = Adw.PreferencesPage()
+
+        # ── Overview / Battery Group ─────────────────────────────────────────
+        battery_group = Adw.PreferencesGroup()
+        hero_card = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=12,
+            css_classes=["card", "battery-hero-card"],
+        )
+
+        self._earbuds_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=8,
+            homogeneous=True,
+        )
+        self._tile_left = BatteryRingTile(tr("左耳", "Left"))
+        self._tile_right = BatteryRingTile(tr("右耳", "Right"))
+        self._tile_case = BatteryRingTile(tr("充电盒", "Case"))
+        self._earbuds_box.append(self._tile_left)
+        self._earbuds_box.append(self._tile_right)
+        self._earbuds_box.append(self._tile_case)
+        hero_card.append(self._earbuds_box)
+
+        self._headphone_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            halign=Gtk.Align.CENTER,
+            visible=False,
+        )
+        self._tile_headphone = BatteryRingTile(tr("头戴式耳机", "Headphones"), size=84)
+        self._headphone_box.append(self._tile_headphone)
+        hero_card.append(self._headphone_box)
+
+        battery_group.add(hero_card)
+        page.add(battery_group)
+
+        # ── Group 1: Noise Control ───────────────────────────────────────────
+        noise_group = Adw.PreferencesGroup(title=tr("降噪与聆听模式", "Noise Control"))
+
+        mode_row = Adw.ActionRow(title=tr("当前模式", "Listening Mode"))
+        mode_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            valign=Gtk.Align.CENTER,
+            css_classes=["linked", "mode-segmented"],
+        )
+        self._mode_buttons: dict[int, Gtk.ToggleButton] = {}
+        first_btn = None
+        for mode_id, label in [
+            (MODE_OFF, tr("关闭", "Off")),
+            (MODE_TRANSPARENCY, tr("通透", "Transparency")),
+            (MODE_ANC, tr("降噪", "ANC")),
+            (MODE_ADAPTIVE, tr("自适应", "Adaptive")),
+        ]:
+            btn = Gtk.ToggleButton(label=label)
+            if first_btn is not None:
+                btn.set_group(first_btn)
+            else:
+                first_btn = btn
+            btn.connect("toggled", self._on_mode_toggled, mode_id)
+            self._mode_buttons[mode_id] = btn
+            mode_box.append(btn)
+
+        # Put segmented control as full-width card row underneath for spacious touch/click targets
+        mode_card = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=8,
+        )
+        mode_box.set_homogeneous(True)
+        mode_box.set_hexpand(True)
+        mode_card.append(mode_box)
+        mode_card.set_margin_bottom(6)
+        noise_group.add(mode_card)
+        del mode_row
+
+        row, self._set_allow_off, _ = make_switch_row(
+            tr("允许「关闭」聆听模式", "Off Listening Mode"),
+            tr("启用后可在模式列表中选择完全关闭降噪与通透", "Allow switching listening mode to Off"),
+            lambda val: self._call_dbus("SetAllowOffMode", "(b)", (val,)),
+        )
+        noise_group.add(row)
+
+        row, self._set_one_bud_anc, _ = make_switch_row(
+            tr("单耳降噪", "Noise Cancellation with One AirPod"),
+            tr("仅佩戴一只耳机时仍允许启用主动降噪", "Enable ANC when wearing a single AirPod"),
+            lambda val: self._call_dbus("SetOneBudAnc", "(b)", (val,)),
+        )
+        noise_group.add(row)
+
+        adaptive_row = Adw.ActionRow(
+            title=tr("自适应降噪强度", "Adaptive Audio Noise Level"),
+            subtitle=tr("数值越低降噪越强，数值越高保留更多环境音", "Lower = more noise reduction, higher = more ambient sound"),
+        )
+        adaptive_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=8,
+            valign=Gtk.Align.CENTER,
+        )
+        self._adaptive_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self._adaptive_scale.set_size_request(145, -1)
+        self._adaptive_scale.set_draw_value(False)
+        self._adaptive_scale.add_mark(0, Gtk.PositionType.BOTTOM, None)
+        self._adaptive_scale.add_mark(50, Gtk.PositionType.BOTTOM, None)
+        self._adaptive_scale.add_mark(100, Gtk.PositionType.BOTTOM, None)
+        self._adaptive_scale.connect("value-changed", self._on_adaptive_changed)
+        self._adaptive_val_label = Gtk.Label(label="50%", css_classes=["slider-value-label"])
+        adaptive_box.append(self._adaptive_scale)
+        adaptive_box.append(self._adaptive_val_label)
+        adaptive_row.add_suffix(adaptive_box)
+        noise_group.add(adaptive_row)
+
+        cycle_row = Adw.ActionRow(
+            title=tr("长按切换循环模式", "Press & Hold Cycle Modes"),
+            subtitle=tr("选择长按耳机柄时参与轮换的聆听模式（至少保留 2 项）", "Modes cycled when pressing and holding the stem"),
+        )
+        cycle_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=4,
+            valign=Gtk.Align.CENTER,
+            css_classes=["cycle-chip-row"],
+        )
+        self._cycle_buttons: dict[int, Gtk.ToggleButton] = {}
+        for bit, label in [
+            (CYCLE_OFF, tr("关闭", "Off")),
+            (CYCLE_TRANSPARENCY, tr("通透", "Trans.")),
+            (CYCLE_ANC, tr("降噪", "ANC")),
+            (CYCLE_ADAPTIVE, tr("自适应", "Adapt.")),
+        ]:
+            cb = Gtk.ToggleButton(label=label, css_classes=["cycle-chip"])
+            cb.connect("toggled", self._on_cycle_chip_toggled, bit)
+            self._cycle_buttons[bit] = cb
+            cycle_box.append(cb)
+        cycle_row.add_suffix(cycle_box)
+        noise_group.add(cycle_row)
+
+        page.add(noise_group)
+
+        # ── Group 2: Smart Audio & Accessibility ─────────────────────────────
+        audio_group = Adw.PreferencesGroup(title=tr("智能音频与提示音", "Audio & Accessibility"))
+
+        row, self._set_conv_awareness, _ = make_switch_row(
+            tr("对话感知", "Conversation Awareness"),
+            tr("检测到你开始说话时自动降低媒体音量", "Lowers media volume automatically when you speak"),
+            lambda val: self._call_dbus("SetConversationAwareness", "(b)", (val,)),
+        )
+        audio_group.add(row)
+
+        row, self._set_pers_vol, _ = make_switch_row(
+            tr("个性化音量", "Personalized Volume"),
+            tr("根据周围环境自动调整媒体音量", "Adjusts media volume in response to your environment"),
+            lambda val: self._call_dbus("SetPersonalizedVolume", "(b)", (val,)),
+        )
+        audio_group.add(row)
+
+        row, self._set_in_case_tone, _ = make_switch_row(
+            tr("充电盒提示音", "Charging Case Sounds"),
+            tr("开启充电盒充电和低电量提示音", "Play sound effects from the charging case"),
+            lambda val: self._call_dbus("SetInCaseTone", "(b)", (val,)),
+        )
+        audio_group.add(row)
+
+        chime_row = Adw.ActionRow(
+            title=tr("提示音音量", "Tone Volume"),
+            subtitle=tr("调整 AirPods 切换模式与提示音的音量", "Volume of AirPods chimes and sound effects"),
+        )
+        chime_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=8,
+            valign=Gtk.Align.CENTER,
+        )
+        self._chime_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 15, 100, 1)
+        self._chime_scale.set_size_request(145, -1)
+        self._chime_scale.set_draw_value(False)
+        self._chime_scale.connect("value-changed", self._on_chime_changed)
+        self._chime_val_label = Gtk.Label(label="100%", css_classes=["slider-value-label"])
+        chime_box.append(self._chime_scale)
+        chime_box.append(self._chime_val_label)
+        chime_row.add_suffix(chime_box)
+        audio_group.add(chime_row)
+
+        row, self._set_hearing_aid, _ = make_switch_row(
+            tr("助听器 / 听力辅助", "Hearing Aid"),
+            tr("启用 AirPods 助听器与听力辅助功能", "Enable AirPods Hearing Aid & Assist"),
+            lambda val: self._call_dbus("SetHearingAid", "(b)", (val,)),
+        )
+        audio_group.add(row)
+
+        row, self._set_sleep_detect, _ = make_switch_row(
+            tr("入睡自动暂停", "Pause Media When Falling Asleep"),
+            tr("检测到入睡时自动暂停播放（需支持机型）", "Automatically pause audio on sleep detection"),
+            lambda val: self._call_dbus("SetSleepDetection", "(b)", (val,)),
+        )
+        audio_group.add(row)
+
+        page.add(audio_group)
+
+        # ── Group 3: Controls, Microphone & Behavior ─────────────────────────
+        ctrl_group = Adw.PreferencesGroup(title=tr("控制、麦克风与行为", "Controls & Behavior"))
+
+        self._mic_row = Adw.ComboRow(
+            title=tr("麦克风", "Microphone"),
+            subtitle=tr("选择通话与录音时使用的麦克风耳机", "Select which AirPod microphone is active"),
+            model=Gtk.StringList.new([
+                tr("自动切换", "Automatic"),
+                tr("始终右耳", "Always Right"),
+                tr("始终左耳", "Always Left"),
+            ]),
+        )
+        self._mic_row.connect("notify::selected", self._on_mic_selected)
+        ctrl_group.add(self._mic_row)
+
+        row, self._set_vol_swipe, _ = make_switch_row(
+            tr("耳柄滑动调音量", "Volume Swipe Control"),
+            tr("在耳机柄上下滑动调节音量", "Swipe up or down on the stem to adjust volume"),
+            lambda val: self._call_dbus("SetVolumeSwipe", "(b)", (val,)),
+        )
+        ctrl_group.add(row)
+
+        row, self._set_stem_ctrl, _ = make_switch_row(
+            tr("耳柄按压切歌", "Stem Press Track Control"),
+            tr("双击下一曲、三击上一曲（通过 MPRIS 控制）", "Double-press next track, triple-press previous track"),
+            lambda val: self._call_dbus("SetStemControl", "(b)", (val,)),
+        )
+        ctrl_group.add(row)
+
+        row, self._set_ear_detect, _ = make_switch_row(
+            tr("自动入耳检测", "Automatic Ear Detection"),
+            tr("摘下耳机自动暂停媒体，重新戴上自动恢复播放", "Automatically pause/resume media on ear detection"),
+            lambda val: self._call_dbus("SetEarDetectionEnabled", "(b)", (val,)),
+        )
+        ctrl_group.add(row)
+
+        row, self._set_disconnect_unworn, _ = make_switch_row(
+            tr("摘下后释放音频输出", "Deactivate A2DP When Not Wearing"),
+            tr("双耳均摘下时关闭 A2DP 通道，防止系统误从耳机放音", "Deactivate Bluetooth A2DP sink while buds are out"),
+            lambda val: self._call_dbus("SetDisconnectWhenNotWearing", "(b)", (val,)),
+        )
+        ctrl_group.add(row)
+
+        row, self._set_auto_connect, _ = make_switch_row(
+            tr("BLE 靠近自动重连", "BLE Auto-Connect"),
+            tr("检测到附近未连接的本机 AirPods 广播时自动连接", "Reconnect automatically when AirPods advertise nearby"),
+            lambda val: self._call_dbus("SetAutoConnect", "(b)", (val,)),
+        )
+        ctrl_group.add(row)
+
+        page.add(ctrl_group)
+
+        # ── Group 4: Device & Hardware Info ──────────────────────────────────
+        info_group = Adw.PreferencesGroup(title=tr("设备与关于", "Device & About"))
+
+        self._rename_row = Adw.EntryRow(
+            title=tr("设备名称", "Device Name"),
+            show_apply_button=True,
+        )
+        self._rename_row.connect("apply", self._on_rename_applied)
+        info_group.add(self._rename_row)
+
+        self._info_model = self._make_property_row(tr("型号", "Model"))
+        self._info_firmware = self._make_property_row(tr("固件版本", "Firmware"))
+        self._info_mac = self._make_property_row(tr("蓝牙地址", "Bluetooth Address"), copyable=True)
+        self._info_serial = self._make_property_row(tr("主序列号", "Serial Number"), copyable=True)
+        self._info_left_serial = self._make_property_row(tr("左耳序列号", "Left Serial Number"), copyable=True)
+        self._info_right_serial = self._make_property_row(tr("右耳序列号", "Right Serial Number"), copyable=True)
+        self._info_hw = self._make_property_row(tr("硬件修订版 / 厂商", "Hardware / Manufacturer"))
+
+        for r in [
+            self._info_model,
+            self._info_firmware,
+            self._info_mac,
+            self._info_serial,
+            self._info_left_serial,
+            self._info_right_serial,
+            self._info_hw,
+        ]:
+            info_group.add(r)
+
+        page.add(info_group)
+        return page
+
+    def _make_property_row(self, title: str, copyable: bool = False) -> Adw.ActionRow:
+        row = Adw.ActionRow(title=title, subtitle="--", css_classes=["property"])
+        if copyable:
+            btn = Gtk.Button(
+                icon_name="edit-copy-symbolic",
+                valign=Gtk.Align.CENTER,
+                css_classes=["flat"],
+                tooltip_text=tr("复制", "Copy"),
+            )
+            btn.connect("clicked", lambda _b, r=row: self._copy_text(r.get_subtitle()))
+            row.add_suffix(btn)
+        return row
+
+    def _copy_text(self, value: str | None):
+        if not value or value == "--":
+            return
+        display = Gdk.Display.get_default()
+        if display is not None:
+            display.get_clipboard().set(value)
+            self._show_toast(tr(f"已复制：{value}", f"Copied: {value}"))
+
+    def _show_toast(self, message: str):
+        self._toast_overlay.add_toast(Adw.Toast.new(message))
+
+    # ── D-Bus Lifecycle ──────────────────────────────────────────────────────
+    def _start_dbus_watch(self):
+        self._watch_id = Gio.bus_watch_name(
+            Gio.BusType.SESSION,
+            DBUS_NAME,
+            Gio.BusNameWatcherFlags.NONE,
+            self._on_daemon_appeared,
+            self._on_daemon_vanished,
+        )
+
+    def _on_daemon_appeared(self, _conn, _name, _owner):
+        self._daemon_present = True
+        if not self._signal_sub_id:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            self._signal_sub_id = bus.signal_subscribe(
+                DBUS_NAME,
+                DBUS_IFACE,
+                "StateChanged",
+                DBUS_PATH,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_state_signal,
+            )
+        self._fetch_state()
+
+    def _on_daemon_vanished(self, _conn, _name):
+        self._daemon_present = False
+        if self._signal_sub_id:
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            bus.signal_unsubscribe(self._signal_sub_id)
+            self._signal_sub_id = 0
+        self._state = {}
+        self._apply_state()
+
+    def _on_state_signal(self, _conn, _sender, _path, _iface, _signal, params):
+        try:
+            state_json = params.unpack()[0]
+            self._ingest_json(state_json)
+        except Exception as exc:
+            print(f"[librepods-next] Failed to unpack StateChanged: {exc}", file=sys.stderr)
+
+    def _fetch_state(self):
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        bus.call(
+            DBUS_NAME,
+            DBUS_PATH,
+            DBUS_IFACE,
+            "GetStateJson",
+            None,
+            GLib.VariantType.new("(s)"),
+            Gio.DBusCallFlags.NONE,
+            2000,
+            None,
+            self._on_fetch_done,
+        )
+
+    def _on_fetch_done(self, bus, res):
+        try:
+            reply = bus.call_finish(res)
+            self._ingest_json(reply.unpack()[0])
+        except Exception as exc:
+            print(f"[librepods-next] GetStateJson error: {exc}", file=sys.stderr)
+
+    def _ingest_json(self, state_json: str):
+        try:
+            self._state = json.loads(state_json)
+        except json.JSONDecodeError:
+            return
+        self._apply_state()
+
+    def _call_dbus(self, method: str, sig: str, args: tuple, toast_ok: str | None = None):
+        if self._syncing or not self._daemon_present:
+            return
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        variant = GLib.Variant(sig, args)
+        bus.call(
+            DBUS_NAME,
+            DBUS_PATH,
+            DBUS_IFACE,
+            method,
+            variant,
+            None,
+            Gio.DBusCallFlags.NONE,
+            3000,
+            None,
+            self._on_call_done,
+            (method, toast_ok),
+        )
+
+    def _on_call_done(self, bus, res, user_data):
+        method, toast_ok = user_data
+        try:
+            bus.call_finish(res)
+            if toast_ok:
+                self._show_toast(toast_ok)
+        except Exception as exc:
+            self._show_toast(tr(f"操作失败：{exc}", f"{method} failed: {exc}"))
+            self._fetch_state()
+
+    # ── UI Synchronization ───────────────────────────────────────────────────
+    def _apply_state(self):
+        if not self._daemon_present:
+            self._window_title.set_subtitle(tr("后台服务未运行", "Daemon stopped"))
+            self._stack.set_visible_child_name("daemon-offline")
+            return
+
+        s = self._state
+        if not s.get("connected"):
+            self._window_title.set_subtitle(tr("未连接", "Disconnected"))
+            self._stack.set_visible_child_name("disconnected")
+            return
+
+        self._syncing = True
+        try:
+            name = (s.get("name") or "").strip() or "AirPods"
+            model = (s.get("model") or "").strip()
+            self._window_title.set_subtitle(f"{name} · {model}" if model and model != name else name)
+            self._stack.set_visible_child_name("connected")
+
+            if s.get("is_headphone"):
+                self._earbuds_box.set_visible(False)
+                self._headphone_box.set_visible(True)
+                self._tile_headphone.update_state(s.get("battery_headphone"))
+            else:
+                self._earbuds_box.set_visible(True)
+                self._headphone_box.set_visible(False)
+                self._tile_left.update_state(s.get("battery_left"), s.get("ear_detection_primary"))
+                self._tile_right.update_state(s.get("battery_right"), s.get("ear_detection_secondary"))
+                self._tile_case.update_state(s.get("battery_case"))
+
+            mode = int(s.get("listening_mode", 0))
+            for mid, btn in self._mode_buttons.items():
+                btn.set_active(mid == mode)
+
+            self._set_allow_off(bool(s.get("allow_off_mode", False)))
+            self._set_one_bud_anc(bool(s.get("one_bud_anc", False)))
+
+            adaptive = int(s.get("adaptive_noise_level", 50))
+            self._adaptive_scale.set_value(adaptive)
+            self._adaptive_val_label.set_label(f"{adaptive}%")
+
+            cycle_mask = int(s.get("listening_mode_cycle_mask", 0x06))
+            for bit, btn in self._cycle_buttons.items():
+                btn.set_active(bool(cycle_mask & bit))
+
+            self._set_conv_awareness(bool(s.get("conversation_awareness", False)))
+            self._set_pers_vol(bool(s.get("personalized_volume", False)))
+            self._set_in_case_tone(bool(s.get("in_case_tone", True)))
+
+            chime = max(15, min(100, int(s.get("chime_volume", 100))))
+            self._chime_scale.set_value(chime)
+            self._chime_val_label.set_label(f"{chime}%")
+
+            self._set_hearing_aid(bool(s.get("hearing_aid", False)))
+            self._set_sleep_detect(bool(s.get("sleep_detection", False)))
+
+            mic_mode = max(0, min(2, int(s.get("mic_mode", 0))))
+            self._mic_row.set_selected(mic_mode)
+
+            self._set_vol_swipe(bool(s.get("volume_swipe", True)))
+            self._set_stem_ctrl(bool(s.get("stem_control", False)))
+            self._set_ear_detect(bool(s.get("ear_detection_enabled", True)))
+            self._set_disconnect_unworn(bool(s.get("disconnect_when_not_wearing", True)))
+            self._set_auto_connect(bool(s.get("auto_connect", False)))
+
+            if not self._rename_row.has_focus():
+                self._rename_row.set_text(name)
+
+            model_num = s.get("model_number") or ""
+            self._info_model.set_subtitle(
+                f"{model} ({model_num})" if model and model_num and model != model_num else (model or model_num or "--")
+            )
+            fw_parts = [v for v in [s.get("firmware_version"), s.get("version2"), s.get("version3")] if v]
+            self._info_firmware.set_subtitle(" / ".join(fw_parts) if fw_parts else "--")
+            self._info_mac.set_subtitle(s.get("address") or "--")
+            self._info_serial.set_subtitle(s.get("serial_number") or "--")
+            self._info_left_serial.set_subtitle(s.get("left_serial_number") or "--")
+            self._info_right_serial.set_subtitle(s.get("right_serial_number") or "--")
+            hw_parts = [v for v in [s.get("hardware_revision"), s.get("manufacturer")] if v]
+            self._info_hw.set_subtitle(" · ".join(hw_parts) if hw_parts else "--")
+        finally:
+            self._syncing = False
+
+    # ── Widget Event Handlers ────────────────────────────────────────────────
+    def _on_mode_toggled(self, btn: Gtk.ToggleButton, mode_id: int):
+        if self._syncing or not btn.get_active():
+            return
+        self._call_dbus("SetListeningMode", "(y)", (mode_id,))
+
+    def _on_adaptive_changed(self, scale: Gtk.Scale):
+        val = int(round(scale.get_value()))
+        self._adaptive_val_label.set_label(f"{val}%")
+        if self._syncing:
+            return
+        if self._adaptive_debounce_id:
+            GLib.source_remove(self._adaptive_debounce_id)
+        self._adaptive_debounce_id = GLib.timeout_add(
+            150, self._commit_adaptive, val
+        )
+
+    def _commit_adaptive(self, val: int):
+        self._adaptive_debounce_id = 0
+        self._call_dbus("SetAdaptiveNoiseLevel", "(y)", (val,))
+        return GLib.SOURCE_REMOVE
+
+    def _on_chime_changed(self, scale: Gtk.Scale):
+        val = int(round(scale.get_value()))
+        self._chime_val_label.set_label(f"{val}%")
+        if self._syncing:
+            return
+        if self._chime_debounce_id:
+            GLib.source_remove(self._chime_debounce_id)
+        self._chime_debounce_id = GLib.timeout_add(
+            150, self._commit_chime, val
+        )
+
+    def _commit_chime(self, val: int):
+        self._chime_debounce_id = 0
+        self._call_dbus("SetChimeVolume", "(y)", (val,))
+        return GLib.SOURCE_REMOVE
+
+    def _on_cycle_chip_toggled(self, btn: Gtk.ToggleButton, bit: int):
+        if self._syncing:
+            return
+        mask = 0
+        for b, widget in self._cycle_buttons.items():
+            if widget.get_active():
+                mask |= b
+        if bin(mask).count("1") < 2:
+            self._syncing = True
+            btn.set_active(True)
+            self._syncing = False
+            self._show_toast(tr("长按循环至少需要保留 2 个模式", "At least 2 modes must remain enabled"))
+            return
+        self._call_dbus("SetListeningModeCycleMask", "(y)", (mask,))
+
+    def _on_mic_selected(self, row: Adw.ComboRow, _pspec):
+        if self._syncing:
+            return
+        idx = int(row.get_selected())
+        if 0 <= idx <= 2:
+            self._call_dbus("SetMicMode", "(y)", (idx,))
+
+    def _on_rename_applied(self, row: Adw.EntryRow):
+        new_name = row.get_text().strip()
+        if not new_name:
+            self._show_toast(tr("名称不能为空", "Name cannot be empty"))
+            return
+        self._call_dbus(
+            "Rename",
+            "(s)",
+            (new_name,),
+            toast_ok=tr(f"已重命名为「{new_name}」", f"Renamed to '{new_name}'"),
+        )
+
+    def _on_start_daemon_clicked(self, _btn):
+        try:
+            subprocess.Popen(["systemctl", "--user", "start", "librepods-next.service"])
+            self._show_toast(tr("正在启动后台服务…", "Starting background service…"))
+        except Exception as exc:
+            self._show_toast(tr(f"启动失败：{exc}", f"Failed to start daemon: {exc}"))
+
+    def _on_open_bt_settings(self, _btn):
+        try:
+            subprocess.Popen(["gnome-control-center", "bluetooth"])
+        except Exception as exc:
+            self._show_toast(tr(f"无法打开蓝牙设置：{exc}", f"Cannot open Bluetooth settings: {exc}"))
+
+    def _on_destroy(self, _win):
+        if self._adaptive_debounce_id:
+            GLib.source_remove(self._adaptive_debounce_id)
+            self._adaptive_debounce_id = 0
+        if self._chime_debounce_id:
+            GLib.source_remove(self._chime_debounce_id)
+            self._chime_debounce_id = 0
+        if self._signal_sub_id:
+            try:
+                Gio.bus_get_sync(Gio.BusType.SESSION, None).signal_unsubscribe(self._signal_sub_id)
+            except Exception:
+                pass
+            self._signal_sub_id = 0
+        if self._watch_id:
+            Gio.bus_unwatch_name(self._watch_id)
+            self._watch_id = 0
+
+
+class LibrePodsApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        self._window: LibrePodsWindow | None = None
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+
+        provider = Gtk.CssProvider()
+        if hasattr(provider, "load_from_string"):
+            provider.load_from_string(APP_CSS)
+        else:
+            provider.load_from_data(APP_CSS.encode("utf-8"))
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+        about_action = Gio.SimpleAction.new("about", None)
+        about_action.connect("activate", self._on_about)
+        self.add_action(about_action)
+
+    def do_activate(self):
+        if self._window is None:
+            self._window = LibrePodsWindow(self)
+        self._window.present()
+
+    def _on_about(self, _action, _param):
+        if hasattr(Adw, "AboutDialog"):
+            dlg = Adw.AboutDialog(
+                application_name="LibrePods NEXT",
+                application_icon=APP_ID,
+                version="0.1.0",
+                developer_name="Lymeeee",
+                website="https://github.com/Lymeeee/librepods_next",
+                license_type=Gtk.License.GPL_3_0,
+                comments=tr(
+                    "基于 LibrePods Rust 协议重构的原生 Libadwaita + GNOME Shell AirPods 控制工具。",
+                    "Native Libadwaita & GNOME Shell AirPods companion backed by a Rust daemon.",
+                ),
+            )
+            dlg.present(self._window)
+        else:
+            dlg = Adw.AboutWindow(
+                transient_for=self._window,
+                application_name="LibrePods NEXT",
+                application_icon=APP_ID,
+                version="0.1.0",
+                developer_name="Lymeeee",
+                website="https://github.com/Lymeeee/librepods_next",
+                license_type=Gtk.License.GPL_3_0,
+            )
+            dlg.present()
+
+
+def main() -> int:
+    app = LibrePodsApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

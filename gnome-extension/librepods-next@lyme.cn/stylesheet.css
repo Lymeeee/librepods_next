@@ -1,0 +1,160 @@
+/* Top bar circular battery ring */
+.librepods-panel-box {
+    padding: 0 2px;
+}
+
+.librepods-panel-ring {
+    width: 20px;
+    height: 20px;
+}
+
+/* Popup card container */
+.librepods-menu-item {
+    padding: 0 !important;
+    background-color: transparent !important;
+}
+
+.librepods-menu-item:hover,
+.librepods-menu-item:active,
+.librepods-menu-item:focus {
+    background-color: transparent !important;
+}
+
+.librepods-popup-root {
+    min-width: 296px;
+    padding: 14px 16px 16px 16px;
+    spacing: 12px;
+}
+
+/* Header */
+.librepods-header-row {
+    spacing: 12px;
+}
+
+.librepods-icon-badge {
+    width: 38px;
+    height: 38px;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.11);
+}
+
+.librepods-header-icon {
+    icon-size: 18px;
+}
+
+.librepods-title-col {
+    spacing: 2px;
+}
+
+.librepods-device-name {
+    font-size: 1.08em;
+    font-weight: 700;
+}
+
+.librepods-device-subtitle {
+    font-size: 0.84em;
+    opacity: 0.68;
+}
+
+.librepods-settings-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 999px;
+    background-color: rgba(255, 255, 255, 0.08);
+    transition-duration: 120ms;
+}
+
+.librepods-settings-btn:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+}
+
+.librepods-settings-btn:active {
+    background-color: rgba(255, 255, 255, 0.22);
+}
+
+.librepods-settings-icon {
+    icon-size: 16px;
+}
+
+/* Battery tiles */
+.librepods-battery-row {
+    spacing: 8px;
+}
+
+.librepods-battery-tile {
+    padding: 10px 8px 9px 8px;
+    border-radius: 12px;
+    background-color: rgba(255, 255, 255, 0.06);
+    spacing: 6px;
+}
+
+.librepods-battery-tile-dim {
+    opacity: 0.5;
+}
+
+.librepods-tile-ring-wrap {
+    width: 46px;
+    height: 46px;
+}
+
+.librepods-tile-ring {
+    width: 46px;
+    height: 46px;
+}
+
+.librepods-tile-pct {
+    font-size: 0.78em;
+    font-weight: 700;
+}
+
+.librepods-tile-label {
+    font-size: 0.82em;
+    opacity: 0.82;
+}
+
+/* Divider */
+.librepods-separator {
+    height: 1px;
+    background-color: rgba(255, 255, 255, 0.10);
+    margin: 2px 0;
+}
+
+/* Listening mode segmented pill selector */
+.librepods-section-title {
+    font-size: 0.84em;
+    font-weight: 600;
+    opacity: 0.72;
+}
+
+.librepods-mode-strip {
+    padding: 4px;
+    border-radius: 14px;
+    background-color: rgba(255, 255, 255, 0.07);
+    spacing: 4px;
+}
+
+.librepods-mode-btn {
+    padding: 7px 8px;
+    border-radius: 10px;
+    font-size: 0.88em;
+    font-weight: 600;
+    background-color: transparent;
+    transition-duration: 120ms;
+}
+
+.librepods-mode-btn:hover {
+    background-color: rgba(255, 255, 255, 0.11);
+}
+
+.librepods-mode-btn:active {
+    background-color: rgba(255, 255, 255, 0.16);
+}
+
+.librepods-mode-btn-active {
+    background-color: #3584e4;
+    color: #ffffff;
+}
+
+.librepods-mode-btn-active:hover {
+    background-color: #4a92ea;
+}

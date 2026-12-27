@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import GObject from 'gi://GObject';
+import St from 'gi://St';
+import cairo from 'cairo';
+
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+
+const DBUS_NAME = 'cn.lyme.LibrePodsNext.Daemon';
+const DBUS_PATH = '/cn/lyme/LibrePodsNext/Daemon';
+const DBUS_IFACE = 'cn.lyme.LibrePodsNext.Daemon';
+
+const MODE_OFF = 1;
+const MODE_ANC = 2;
+const MODE_TRANSPARENCY = 3;
+const MODE_ADAPTIVE = 4;
+
+const IS_ZH = GLib.get_language_names().some(lang => lang.startsWith('zh'));
+
+const STRINGS = IS_ZH
+    ? {
+        connected: '已连接',
+        listeningMode: '降噪模式',
+        modeOff: '关闭',
+        modeTransparency: '通透',
+        modeAnc: '降噪',
+        modeAdaptive: '自适应',
+        left: '左耳',
+        right: '右耳',
+        caseLabel: '充电盒',
+        headphone: '头戴式耳机',
+        charging: '充电中',
+        defaultName: 'AirPods',
+        openSettings: '打开完整设置',
+    }
+    : {
+        connected: 'Connected',
+        listeningMode: 'Noise Control',
+        modeOff: 'Off',
+        modeTransparency: 'Transparency',
+        modeAnc: 'ANC',
+        modeAdaptive: 'Adaptive',
+        left: 'Left',
+        right: 'Right',
+        caseLabel: 'Case',
+        headphone: 'Headphones',
+        charging: 'Charging',
+        defaultName: 'AirPods',
+        openSettings: 'Open Settings',
+    };
+
+const MODE_OPTIONS = [
+    {id: MODE_OFF, label: STRINGS.modeOff},
+    {id: MODE_TRANSPARENCY, label: STRINGS.modeTransparency},
+    {id: MODE_ANC, label: STRINGS.modeAnc},
+    {id: MODE_ADAPTIVE, label: STRINGS.modeAdaptive},
+];
+
+function boxOrientation(vertical) {
+    if (GObject.Object.find_property.call(St.BoxLayout, 'orientation')) {
+        return {
+            orientation: vertical
+                ? Clutter.Orientation.VERTICAL
+                : Clutter.Orientation.HORIZONTAL,
+        };
+    }
+    return {vertical};
+}
+
+function getForegroundRgba(actor) {
+    try {
+        const themeNode = actor.get_theme_node();
+        const color = themeNode.get_foreground_color();
+        return [
+            color.red / 255,
+            color.green / 255,
+            color.blue / 255,
+            color.alpha / 255,
+        ];
+    } catch {
+        return [1.0, 1.0, 1.0, 1.0];
+    }
+}
+
+function getRingAccentColor(level, charging, fg) {
+    if (charging)
+        return [0.20, 0.82, 0.48, 1.0]; // GNOME Adwaita green (#33d17a)
+    if (level >= 0 && level <= 10)
+        return [0.88, 0.11, 0.14, 1.0]; // GNOME Adwaita red (#e01b24)
+    if (level >= 0 && level <= 20)
+        return [0.96, 0.83, 0.18, 1.0]; // GNOME Adwaita amber (#f6d32d)
+    return fg;
+}
+
+function drawLightningBolt(cr, cx, cy, size, rgba) {
+    cr.save();
+    cr.setSourceRGBA(rgba[0], rgba[1], rgba[2], rgba[3]);
+    cr.moveTo(cx + size * 0.12, cy - size * 0.56);
+    cr.lineTo(cx - size * 0.34, cy + size * 0.06);
+    cr.lineTo(cx - size * 0.02, cy + size * 0.06);
+    cr.lineTo(cx - size * 0.14, cy + size * 0.56);
+    cr.lineTo(cx + size * 0.34, cy - size * 0.06);
+    cr.lineTo(cx + size * 0.02, cy - size * 0.06);
+    cr.closePath();
+    cr.fill();
+    cr.restore();
+}
+
+function drawMiniHeadphoneGlyph(cr, cx, cy, size, rgba) {
+    cr.save();
+    cr.setSourceRGBA(rgba[0], rgba[1], rgba[2], rgba[3] * 0.92);
+    cr.setLineCap(cairo.LineCap.ROUND);
+
+    const archR = size * 0.36;
+    const archCy = cy + size * 0.04;
+    cr.setLineWidth(Math.max(1.2, size * 0.12));
+    cr.arc(cx, archCy, archR, Math.PI, 2 * Math.PI);
+    cr.stroke();
+
+    const cupW = size * 0.16;
+    const cupH = size * 0.32;
+    const cupY = archCy - size * 0.04;
+    const drawPill = x => {
+        const r = cupW / 2;
+        cr.newSubPath();
+        cr.arc(x + r, cupY + r, r, Math.PI, 2 * Math.PI);
+        cr.arc(x + r, cupY + cupH - r, r, 0, Math.PI);
+        cr.closePath();
+        cr.fill();
+    };
+    drawPill(cx - archR - cupW * 0.45);
+    drawPill(cx + archR - cupW * 0.55);
+    cr.restore();
+}
+
+function drawBatteryRing(area, level, charging, disconnected, showInnerGlyph) {
+    const cr = area.get_context();
+    const [w, h] = area.get_surface_size();
+    const size = Math.min(w, h);
+    if (size <= 0) {
+        cr.$dispose();
+        return;
+    }
+
+    const cx = w / 2;
+    const cy = h / 2;
+    const stroke = Math.max(2.0, size * 0.115);
+    const radius = (size - stroke) / 2 - size * 0.04;
+    const fg = getForegroundRgba(area);
+
+    cr.setOperator(cairo.Operator.CLEAR);
+    cr.paint();
+    cr.setOperator(cairo.Operator.OVER);
+
+    // Track ring
+    cr.setLineWidth(stroke);
+    cr.setSourceRGBA(fg[0], fg[1], fg[2], disconnected ? 0.16 : 0.26);
+    cr.arc(cx, cy, radius, 0, 2 * Math.PI);
+    cr.stroke();
+
+    // Active progress arc
+    if (!disconnected && level >= 0) {
+        const clamped = Math.max(0, Math.min(100, level));
+        const fraction = clamped / 100;
+        if (fraction > 0) {
+            const accent = getRingAccentColor(clamped, charging, fg);
+            cr.setSourceRGBA(accent[0], accent[1], accent[2], accent[3]);
+            cr.setLineCap(cairo.LineCap.ROUND);
+            cr.setLineWidth(stroke);
+            const start = -Math.PI / 2;
+            const end = start + 2 * Math.PI * fraction;
+            cr.arc(cx, cy, radius, start, end);
+            cr.stroke();
+        }
+    }
+
+    if (showInnerGlyph) {
+        const innerSize = radius * 1.15;
+        if (!disconnected && charging) {
+            drawLightningBolt(cr, cx, cy, innerSize, [0.20, 0.82, 0.48, 1.0]);
+        } else {
+            drawMiniHeadphoneGlyph(cr, cx, cy, innerSize, fg);
+        }
+    }
+
+    cr.$dispose();
+}
+
+function defaultState() {
+    return {
+        connected: false,
+        address: '',
+        name: '',
+        model: '',
+        is_headphone: false,
+        battery_primary: -1,
+        primary_charging: false,
+        battery_headphone: {level: -1, charging: false, disconnected: true},
+        battery_left: {level: -1, charging: false, disconnected: true},
+        battery_right: {level: -1, charging: false, disconnected: true},
+        battery_case: {level: -1, charging: false, disconnected: true},
+        listening_mode: 0,
+        allow_off_mode: false,
+    };
+}
+
+export default class LibrePodsNextExtension extends Extension {
+    enable() {
+        this._state = defaultState();
+        this._watchId = 0;
+        this._signalSubId = 0;
+        this._modeButtons = new Map();
+        this._batteryWidgets = {};
+
+        this._buildIndicator();
+        this._buildMenu();
+        this._applyState();
+
+        this._watchId = Gio.bus_watch_name(
+            Gio.BusType.SESSION,
+            DBUS_NAME,
+            Gio.BusNameWatcherFlags.NONE,
+            () => this._onDaemonAppeared(),
+            () => this._onDaemonVanished()
+        );
+    }
+
+    disable() {
+        if (this._signalSubId) {
+            Gio.DBus.session.signal_unsubscribe(this._signalSubId);
+            this._signalSubId = 0;
+        }
+        if (this._watchId) {
+            Gio.bus_unwatch_name(this._watchId);
+            this._watchId = 0;
+        }
+        this._modeButtons.clear();
+        this._batteryWidgets = {};
+
+        if (this._indicator) {
+            this._indicator.destroy();
+            this._indicator = null;
+        }
+        this._panelRing = null;
+        this._nameLabel = null;
+        this._subtitleLabel = null;
+        this._earbudsRow = null;
+        this._headphoneRow = null;
+        this._state = defaultState();
+    }
+
+    _buildIndicator() {
+        this._indicator = new PanelMenu.Button(0.5, this.metadata.name, false);
+        this._indicator.visible = false;
+
+        const container = new St.BoxLayout({
+            ...boxOrientation(false),
+            style_class: 'librepods-panel-box',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+
+        this._panelRing = new St.DrawingArea({
+            style_class: 'librepods-panel-ring',
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+        this._panelRing.connect('repaint', area => {
+            drawBatteryRing(
+                area,
+                this._state.battery_primary,
+                this._state.primary_charging,
+                !this._state.connected,
+                true
+            );
+        });
+
+        container.add_child(this._panelRing);
+        this._indicator.add_child(container);
+        Main.panel.addToStatusArea(this.uuid, this._indicator);
+    }
+
+    _buildMenu() {
+        const menu = this._indicator.menu;
+        menu.removeAll();
+
+        const rootItem = new PopupMenu.PopupBaseMenuItem({
+            reactive: false,
+            can_focus: false,
+            style_class: 'librepods-menu-item',
+        });
+
+        const rootBox = new St.BoxLayout({
+            ...boxOrientation(true),
+            style_class: 'librepods-popup-root',
+            x_expand: true,
+        });
+
+        // Header: icon badge + device name + subtitle
+        const headerRow = new St.BoxLayout({
+            ...boxOrientation(false),
+            style_class: 'librepods-header-row',
+            x_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+
+        const iconBadge = new St.Bin({
+            style_class: 'librepods-icon-badge',
+            y_align: Clutter.ActorAlign.CENTER,
+            child: new St.Icon({
+                icon_name: 'audio-headphones-symbolic',
+                style_class: 'librepods-header-icon',
+            }),
+        });
+
+        const titleCol = new St.BoxLayout({
+            ...boxOrientation(true),
+            style_class: 'librepods-title-col',
+            x_expand: true,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+
+        this._nameLabel = new St.Label({
+            text: STRINGS.defaultName,
+            style_class: 'librepods-device-name',
+        });
+        this._subtitleLabel = new St.Label({
+            text: STRINGS.connected,
+            style_class: 'librepods-device-subtitle',
+        });
+
+        const settingsBtn = new St.Button({
+            style_class: 'librepods-settings-btn',
+            can_focus: true,
+            y_align: Clutter.ActorAlign.CENTER,
+            accessible_name: STRINGS.openSettings,
+            child: new St.Icon({
+                icon_name: 'emblem-system-symbolic',
+                style_class: 'librepods-settings-icon',
+            }),
+        });
+        settingsBtn.connect('clicked', () => {
+            this._indicator.menu.close();
+            try {
+                GLib.spawn_command_line_async('librepods-next');
+            } catch (e) {
+                console.error('[librepods-next] Failed to launch librepods-next app:', e);
+            }
+        });
+
+        titleCol.add_child(this._nameLabel);
+        titleCol.add_child(this._subtitleLabel);
+        headerRow.add_child(iconBadge);
+        headerRow.add_child(titleCol);
+        headerRow.add_child(settingsBtn);
+        rootBox.add_child(headerRow);
+
+        // Battery section: Earbuds (Left / Right / Case)
+        this._earbudsRow = new St.BoxLayout({
+            ...boxOrientation(false),
+            style_class: 'librepods-battery-row',
+            x_expand: true,
+        });
+        this._batteryWidgets.left = this._createBatteryTile(STRINGS.left);
+        this._batteryWidgets.right = this._createBatteryTile(STRINGS.right);
+        this._batteryWidgets.case = this._createBatteryTile(STRINGS.caseLabel);
+        this._earbudsRow.add_child(this._batteryWidgets.left.actor);
+        this._earbudsRow.add_child(this._batteryWidgets.right.actor);
+        this._earbudsRow.add_child(this._batteryWidgets.case.actor);
+        rootBox.add_child(this._earbudsRow);
+
+        // Battery section: Headphone (AirPods Max)
+        this._headphoneRow = new St.BoxLayout({
+            ...boxOrientation(false),
+            style_class: 'librepods-battery-row',
+            x_expand: true,
+            visible: false,
+        });
+        this._batteryWidgets.headphone = this._createBatteryTile(STRINGS.headphone);
+        this._headphoneRow.add_child(this._batteryWidgets.headphone.actor);
+        rootBox.add_child(this._headphoneRow);
+
+        // Subtle separator
+        rootBox.add_child(new St.Widget({
+            style_class: 'librepods-separator',
+            x_expand: true,
+        }));
+
+        // Noise control section
+        const modeTitle = new St.Label({
+            text: STRINGS.listeningMode,
+            style_class: 'librepods-section-title',
+        });
+        rootBox.add_child(modeTitle);
+
+        const modeStrip = new St.BoxLayout({
+            ...boxOrientation(false),
+            style_class: 'librepods-mode-strip',
+            x_expand: true,
+        });
+
+        this._modeButtons.clear();
+        for (const opt of MODE_OPTIONS) {
+            const btn = new St.Button({
+                label: opt.label,
+                style_class: 'librepods-mode-btn',
+                can_focus: true,
+                x_expand: true,
+            });
+            btn.connect('clicked', () => this._onModeClicked(opt.id));
+            this._modeButtons.set(opt.id, btn);
+            modeStrip.add_child(btn);
+        }
+        rootBox.add_child(modeStrip);
+
+        rootItem.add_child(rootBox);
+        menu.addMenuItem(rootItem);
+    }
+
+    _createBatteryTile(title) {
+        const stateRef = {level: -1, charging: false, disconnected: true};
+
+        const tile = new St.BoxLayout({
+            ...boxOrientation(true),
+            style_class: 'librepods-battery-tile',
+            x_expand: true,
+            x_align: Clutter.ActorAlign.FILL,
+        });
+
+        const ringStack = new St.Widget({
+            layout_manager: new Clutter.BinLayout(),
+            style_class: 'librepods-tile-ring-wrap',
+            x_align: Clutter.ActorAlign.CENTER,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+
+        const ring = new St.DrawingArea({
+            style_class: 'librepods-tile-ring',
+            x_expand: true,
+            y_expand: true,
+        });
+        ring.connect('repaint', area => {
+            drawBatteryRing(area, stateRef.level, stateRef.charging, stateRef.disconnected, false);
+        });
+
+        const pctLabel = new St.Label({
+            text: '--',
+            style_class: 'librepods-tile-pct',
+            x_align: Clutter.ActorAlign.CENTER,
+            y_align: Clutter.ActorAlign.CENTER,
+        });
+
+        ringStack.add_child(ring);
+        ringStack.add_child(pctLabel);
+
+        const captionLabel = new St.Label({
+            text: title,
+            style_class: 'librepods-tile-label',
+            x_align: Clutter.ActorAlign.CENTER,
+        });
+
+        tile.add_child(ringStack);
+        tile.add_child(captionLabel);
+
+        return {
+            actor: tile,
+            ring,
+            pctLabel,
+            captionLabel,
+            baseTitle: title,
+            stateRef,
+        };
+    }
+
+    _updateBatteryTile(widget, data) {
+        const disconnected = !data || data.disconnected || data.level < 0;
+        widget.stateRef.level = disconnected ? -1 : data.level;
+        widget.stateRef.charging = !disconnected && Boolean(data.charging);
+        widget.stateRef.disconnected = disconnected;
+
+        if (disconnected) {
+            widget.pctLabel.text = '--';
+            widget.captionLabel.text = widget.baseTitle;
+            widget.actor.add_style_class_name('librepods-battery-tile-dim');
+        } else {
+            widget.pctLabel.text = `${data.level}%`;
+            widget.captionLabel.text = data.charging
+                ? `${widget.baseTitle} ⚡`
+                : widget.baseTitle;
+            widget.actor.remove_style_class_name('librepods-battery-tile-dim');
+        }
+        widget.ring.queue_repaint();
+    }
+
+    _applyState() {
+        if (!this._indicator)
+            return;
+
+        const s = this._state;
+        this._indicator.visible = Boolean(s.connected);
+        if (this._panelRing)
+            this._panelRing.queue_repaint();
+
+        if (!s.connected) {
+            if (this._indicator.menu.isOpen)
+                this._indicator.menu.close();
+            return;
+        }
+
+        const displayName = s.name && s.name.trim().length > 0
+            ? s.name.trim()
+            : STRINGS.defaultName;
+        this._nameLabel.text = displayName;
+
+        const modelPart = s.model && s.model !== displayName ? s.model : '';
+        this._subtitleLabel.text = modelPart
+            ? `${modelPart} · ${STRINGS.connected}`
+            : STRINGS.connected;
+
+        if (s.is_headphone) {
+            this._earbudsRow.visible = false;
+            this._headphoneRow.visible = true;
+            this._updateBatteryTile(this._batteryWidgets.headphone, s.battery_headphone);
+        } else {
+            this._earbudsRow.visible = true;
+            this._headphoneRow.visible = false;
+            this._updateBatteryTile(this._batteryWidgets.left, s.battery_left);
+            this._updateBatteryTile(this._batteryWidgets.right, s.battery_right);
+            this._updateBatteryTile(this._batteryWidgets.case, s.battery_case);
+        }
+
+        for (const [modeId, btn] of this._modeButtons.entries()) {
+            if (s.listening_mode === modeId)
+                btn.add_style_class_name('librepods-mode-btn-active');
+            else
+                btn.remove_style_class_name('librepods-mode-btn-active');
+        }
+    }
+
+    _onDaemonAppeared() {
+        if (!this._signalSubId) {
+            this._signalSubId = Gio.DBus.session.signal_subscribe(
+                DBUS_NAME,
+                DBUS_IFACE,
+                'StateChanged',
+                DBUS_PATH,
+                null,
+                Gio.DBusSignalFlags.NONE,
+                (_conn, _sender, _path, _iface, _signal, params) => {
+                    try {
+                        const [json] = params.deepUnpack();
+                        this._ingestJson(json);
+                    } catch (e) {
+                        console.error('[librepods-next] Failed to unpack StateChanged:', e);
+                    }
+                }
+            );
+        }
+        this._fetchInitialState();
+    }
+
+    _onDaemonVanished() {
+        if (this._signalSubId) {
+            Gio.DBus.session.signal_unsubscribe(this._signalSubId);
+            this._signalSubId = 0;
+        }
+        this._state = defaultState();
+        this._applyState();
+    }
+
+    _fetchInitialState() {
+        Gio.DBus.session.call(
+            DBUS_NAME,
+            DBUS_PATH,
+            DBUS_IFACE,
+            'GetStateJson',
+            null,
+            GLib.VariantType.new('(s)'),
+            Gio.DBusCallFlags.NONE,
+            2000,
+            null,
+            (conn, res) => {
+                try {
+                    const reply = conn.call_finish(res);
+                    const [json] = reply.deepUnpack();
+                    this._ingestJson(json);
+                } catch (e) {
+                    console.error('[librepods-next] GetStateJson failed:', e.message);
+                }
+            }
+        );
+    }
+
+    _ingestJson(json) {
+        try {
+            const parsed = JSON.parse(json);
+            this._state = {...defaultState(), ...parsed};
+            this._applyState();
+        } catch (e) {
+            console.error('[librepods-next] Failed to parse state JSON:', e);
+        }
+    }
+
+    _onModeClicked(modeId) {
+        if (!this._state.connected)
+            return;
+
+        // Optimistic highlight so UI responds immediately
+        this._state.listening_mode = modeId;
+        this._applyState();
+
+        Gio.DBus.session.call(
+            DBUS_NAME,
+            DBUS_PATH,
+            DBUS_IFACE,
+            'SetListeningMode',
+            new GLib.Variant('(y)', [modeId]),
+            null,
+            Gio.DBusCallFlags.NONE,
+            3000,
+            null,
+            (conn, res) => {
+                try {
+                    conn.call_finish(res);
+                } catch (e) {
+                    console.error(`[librepods-next] SetListeningMode(${modeId}) failed:`, e.message);
+                    this._fetchInitialState();
+                }
+            }
+        );
+    }
+}

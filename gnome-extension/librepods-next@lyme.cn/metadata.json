@@ -1,0 +1,16 @@
+{
+  "uuid": "librepods-next@lyme.cn",
+  "name": "LibrePods NEXT",
+  "description": "GNOME Shell top bar circular battery ring and listening mode control for AirPods (backed by headless Rust daemon)",
+  "version": 1,
+  "shell-version": [
+    "45",
+    "46",
+    "47",
+    "48",
+    "49",
+    "50",
+    "51"
+  ],
+  "url": "https://github.com/Lymeeee/librepods_next"
+}
