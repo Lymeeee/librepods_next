@@ -17,10 +17,11 @@ if command -v dnf >/dev/null 2>&1 && [ "$(id -u)" -eq 0 ]; then
         pulseaudio-libs-devel
 fi
 
+git config --global --add safe.directory "$ROOT_DIR" 2>/dev/null || true
 COMMIT_SHA="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo 'local')"
-COMMIT_DATE="$(git -C "$ROOT_DIR" show -s --format=%cd --date=format:%Y%m%d HEAD 2>/dev/null || date +%Y%m%d)"
+COMMIT_TS="$(TZ=UTC git -C "$ROOT_DIR" show -s --format=%cd --date=format-local:%Y%m%d%H%M HEAD 2>/dev/null || date -u +%Y%m%d%H%M)"
 CRATE_VER="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$ROOT_DIR/daemon/Cargo.toml" | head -n1)"
-PKG_VER="${CRATE_VER:-0.1.0}.git${COMMIT_DATE}.${COMMIT_SHA}"
+PKG_VER="${CRATE_VER:-0.1.1}.git${COMMIT_TS}.${COMMIT_SHA}"
 
 cd "$ROOT_DIR/daemon"
 cargo build --release
@@ -81,13 +82,25 @@ install -dm0755 %{buildroot}%{_datadir}/gnome-shell/extensions
 tar -xzf %{SOURCE2} -C %{buildroot}%{_datadir}/gnome-shell/extensions
 
 %post
-if [ \$1 -eq 1 ] && [ -x /usr/bin/systemctl ]; then
+if [ \$1 -ge 1 ] && [ -x /usr/bin/systemctl ]; then
     systemctl --global preset librepods-next.service >/dev/null 2>&1 || systemctl --global enable librepods-next.service >/dev/null 2>&1 || :
+fi
+if [ -x /usr/bin/gtk4-update-icon-cache ]; then
+    /usr/bin/gtk4-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || :
+elif [ -x /usr/bin/gtk-update-icon-cache ]; then
+    /usr/bin/gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || :
 fi
 
 %preun
 if [ \$1 -eq 0 ] && [ -x /usr/bin/systemctl ]; then
     systemctl --global disable librepods-next.service >/dev/null 2>&1 || :
+fi
+
+%postun
+if [ -x /usr/bin/gtk4-update-icon-cache ]; then
+    /usr/bin/gtk4-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || :
+elif [ -x /usr/bin/gtk-update-icon-cache ]; then
+    /usr/bin/gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || :
 fi
 
 %files

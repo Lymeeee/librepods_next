@@ -36,10 +36,11 @@ if [ "$NEED_RUSTUP" -eq 1 ]; then
     export PATH="${HOME}/.cargo/bin:${PATH}"
 fi
 
+git config --global --add safe.directory "$ROOT_DIR" 2>/dev/null || true
 COMMIT_SHA="$(git -C "$ROOT_DIR" rev-parse --short HEAD 2>/dev/null || echo 'local')"
-COMMIT_DATE="$(git -C "$ROOT_DIR" show -s --format=%cd --date=format:%Y%m%d HEAD 2>/dev/null || date +%Y%m%d)"
+COMMIT_TS="$(TZ=UTC git -C "$ROOT_DIR" show -s --format=%cd --date=format-local:%Y%m%d%H%M HEAD 2>/dev/null || date -u +%Y%m%d%H%M)"
 CRATE_VER="$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$ROOT_DIR/daemon/Cargo.toml" | head -n1)"
-PKG_VER="${CRATE_VER:-0.1.0}+git${COMMIT_DATE}.${COMMIT_SHA}-1"
+PKG_VER="${CRATE_VER:-0.1.1}+git${COMMIT_TS}.${COMMIT_SHA}-1"
 
 cd "$ROOT_DIR/daemon"
 cargo build --release
@@ -92,9 +93,14 @@ EOF
 cat > "$PKG_DIR/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
-if [ "$1" = "configure" ] && [ -z "$2" ] && command -v systemctl >/dev/null 2>&1; then
+if [ "$1" = "configure" ] && command -v systemctl >/dev/null 2>&1; then
     systemctl --global preset librepods-next.service >/dev/null 2>&1 || \
         systemctl --global enable librepods-next.service >/dev/null 2>&1 || true
+fi
+if command -v gtk4-update-icon-cache >/dev/null 2>&1; then
+    gtk4-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
+elif command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor >/dev/null 2>&1 || true
 fi
 EOF
 chmod 0755 "$PKG_DIR/DEBIAN/postinst"
