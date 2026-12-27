@@ -431,7 +431,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
 
         self._single_bud_hint = Gtk.Label(
             label=tr(
-                "由于您只佩戴了一边耳机，为防止晕眩故锁定在通透模式。若您有无障碍需求，可开启下方的“单耳降噪”",
+                "由于您只佩戴了一边耳机，为防止晕眩故锁定在通透模式。若您有无障碍需求，可开启下方的“单耳降噪”。",
                 "Locked to Transparency with one AirPod (enable One-AirPod ANC below to unlock)",
             ),
             css_classes=["dim-label", "caption"],
