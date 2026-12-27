@@ -1,6 +1,6 @@
 [package]
 name = "librepods-next-daemon"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Headless Rust background daemon for AirPods on Linux (D-Bus service for GNOME Shell)"

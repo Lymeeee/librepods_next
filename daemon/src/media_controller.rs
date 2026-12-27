@@ -21,6 +21,8 @@ use tokio::sync::Mutex;
 #[derive(Clone, Debug)]
 struct OwnedCardProfileInfo {
     name: Option<String>,
+    priority: u32,
+    available: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -28,6 +30,7 @@ struct OwnedCardInfo {
     index: u32,
     proplist: Proplist,
     profiles: Vec<OwnedCardProfileInfo>,
+    active_profile: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -42,7 +45,6 @@ struct MediaControllerState {
     local_mac: String,
     is_playing: bool,
     paused_by_app_services: Vec<String>,
-    device_index: Option<u32>,
     cached_a2dp_profile: String,
     old_in_ear_data: Vec<bool>,
     user_played_the_media: bool,
@@ -60,7 +62,6 @@ impl MediaControllerState {
             local_mac,
             is_playing: false,
             paused_by_app_services: Vec::new(),
-            device_index: None,
             cached_a2dp_profile: String::new(),
             old_in_ear_data: vec![false, false],
             user_played_the_media: false,
@@ -234,50 +235,54 @@ impl MediaController {
     }
 
     pub async fn activate_a2dp_profile(&self) {
-        let (device_index, mac) = {
+        let mac = {
             let state = self.state.lock().await;
             if state.connected_device_mac.is_empty() {
                 return;
             }
-            (state.device_index, state.connected_device_mac.clone())
+            state.connected_device_mac.clone()
         };
 
-        let mut current_device_index = device_index;
-        if current_device_index.is_none() {
-            current_device_index = self.get_audio_device_index(&mac).await;
-            if let Some(idx) = current_device_index {
-                self.state.lock().await.device_index = Some(idx);
-            } else {
-                return;
-            }
-        }
+        let Some(mut card) = self.get_card_info_by_mac(&mac).await else {
+            return;
+        };
 
-        if !self.is_a2dp_profile_available().await {
+        if !card_has_a2dp_profile(&card) {
             if self.restart_wire_plumber().await {
-                let idx = self.get_audio_device_index(&mac).await;
-                self.state.lock().await.device_index = idx;
-                if !self.is_a2dp_profile_available().await {
+                let Some(refreshed) = self.get_card_info_by_mac(&mac).await else {
+                    return;
+                };
+                if !card_has_a2dp_profile(&refreshed) {
                     return;
                 }
+                card = refreshed;
             } else {
                 return;
             }
         }
 
-        let preferred_profile = self.get_preferred_a2dp_profile().await;
-        if preferred_profile.is_empty() {
-            return;
+        if let Some(active) = card.active_profile.as_deref() {
+            if is_a2dp_sink_profile(active) {
+                self.state.lock().await.cached_a2dp_profile = active.to_string();
+                debug!("A2DP profile already active, keeping: {}", active);
+                return;
+            }
         }
 
-        if let Some(idx) = self.state.lock().await.device_index {
-            let profile_name = preferred_profile.clone();
-            let success =
-                tokio::task::spawn_blocking(move || set_card_profile_sync(idx, &profile_name))
-                    .await
-                    .unwrap_or(false);
-            if success {
-                info!("Activated A2DP profile: {}", preferred_profile);
-            }
+        let cached_profile = self.state.lock().await.cached_a2dp_profile.clone();
+        let Some(preferred_profile) = select_preferred_a2dp_profile(&card, &cached_profile) else {
+            return;
+        };
+        self.state.lock().await.cached_a2dp_profile = preferred_profile.clone();
+
+        let idx = card.index;
+        let profile_name = preferred_profile.clone();
+        let success =
+            tokio::task::spawn_blocking(move || set_card_profile_sync(idx, &profile_name))
+                .await
+                .unwrap_or(false);
+        if success {
+            info!("Activated A2DP profile: {}", preferred_profile);
         }
     }
 
@@ -395,64 +400,6 @@ impl MediaController {
         self.mpris_command("Previous").await;
     }
 
-    async fn is_a2dp_profile_available(&self) -> bool {
-        let Some(index) = self.state.lock().await.device_index else {
-            return false;
-        };
-        tokio::task::spawn_blocking(move || {
-            get_card_info_list_sync()
-                .iter()
-                .find(|c| c.index == index)
-                .map(|card| {
-                    card.profiles
-                        .iter()
-                        .any(|p| p.name.as_ref().is_some_and(|n| n.starts_with("a2dp-sink")))
-                })
-                .unwrap_or(false)
-        })
-        .await
-        .unwrap_or(false)
-    }
-
-    async fn get_preferred_a2dp_profile(&self) -> String {
-        let (device_index, cached_profile) = {
-            let state = self.state.lock().await;
-            (state.device_index, state.cached_a2dp_profile.clone())
-        };
-        let Some(index) = device_index else {
-            return String::new();
-        };
-
-        if !cached_profile.is_empty() && self.is_profile_available(index, &cached_profile).await {
-            return cached_profile;
-        }
-
-        for profile in ["a2dp-sink-sbc_xq", "a2dp-sink-sbc", "a2dp-sink"] {
-            if self.is_profile_available(index, profile).await {
-                self.state.lock().await.cached_a2dp_profile = profile.to_string();
-                return profile.to_string();
-            }
-        }
-        String::new()
-    }
-
-    async fn is_profile_available(&self, card_index: u32, profile: &str) -> bool {
-        let profile_name = profile.to_string();
-        tokio::task::spawn_blocking(move || {
-            get_card_info_list_sync()
-                .iter()
-                .find(|c| c.index == card_index)
-                .map(|card| {
-                    card.profiles
-                        .iter()
-                        .any(|p| p.name.as_ref() == Some(&profile_name))
-                })
-                .unwrap_or(false)
-        })
-        .await
-        .unwrap_or(false)
-    }
-
     async fn restart_wire_plumber(&self) -> bool {
         let result = Command::new("systemctl")
             .args(["--user", "restart", "wireplumber"])
@@ -466,20 +413,17 @@ impl MediaController {
         }
     }
 
-    async fn get_audio_device_index(&self, mac: &str) -> Option<u32> {
+    async fn get_card_info_by_mac(&self, mac: &str) -> Option<OwnedCardInfo> {
         if mac.is_empty() {
             return None;
         }
-        let mac_clone = mac.to_string();
+        let mac_upper = mac.to_uppercase();
         tokio::task::spawn_blocking(move || {
-            for card in get_card_info_list_sync() {
-                if let Some(device_string) = card.proplist.get_str("device.string") {
-                    if device_string.contains(&mac_clone) {
-                        return Some(card.index);
-                    }
-                }
-            }
-            None
+            get_card_info_list_sync().into_iter().find(|card| {
+                card.proplist
+                    .get_str("device.string")
+                    .is_some_and(|s| s.to_uppercase().contains(&mac_upper))
+            })
         })
         .await
         .unwrap_or(None)
@@ -490,15 +434,17 @@ impl MediaController {
         if mac.is_empty() {
             return;
         }
-        let mut device_index = self.state.lock().await.device_index;
-        if device_index.is_none() {
-            device_index = self.get_audio_device_index(&mac).await;
-            self.state.lock().await.device_index = device_index;
-        }
-        let Some(idx) = device_index else {
+        let Some(card) = self.get_card_info_by_mac(&mac).await else {
             return;
         };
 
+        if let Some(active) = card.active_profile.as_deref() {
+            if is_a2dp_sink_profile(active) {
+                self.state.lock().await.cached_a2dp_profile = active.to_string();
+            }
+        }
+
+        let idx = card.index;
         let _ = tokio::task::spawn_blocking(move || {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 set_card_profile_sync(idx, "off")
@@ -671,6 +617,56 @@ fn pulse_connect() -> Option<(Mainloop, Context)> {
     Some((mainloop, context))
 }
 
+fn is_a2dp_sink_profile(name: &str) -> bool {
+    name == "a2dp-sink" || name.starts_with("a2dp-sink-")
+}
+
+fn a2dp_profile_tiebreak_rank(name: &str) -> u8 {
+    match name {
+        "a2dp-sink" => 4,
+        "a2dp-sink-aac" => 3,
+        "a2dp-sink-sbc_xq" => 2,
+        "a2dp-sink-sbc" => 1,
+        _ => 0,
+    }
+}
+
+fn card_has_a2dp_profile(card: &OwnedCardInfo) -> bool {
+    card.profiles
+        .iter()
+        .any(|p| p.name.as_deref().is_some_and(is_a2dp_sink_profile))
+}
+
+fn select_preferred_a2dp_profile(card: &OwnedCardInfo, cached_profile: &str) -> Option<String> {
+    if !cached_profile.is_empty()
+        && is_a2dp_sink_profile(cached_profile)
+        && card
+            .profiles
+            .iter()
+            .any(|p| p.available && p.name.as_deref() == Some(cached_profile))
+    {
+        return Some(cached_profile.to_string());
+    }
+
+    card.profiles
+        .iter()
+        .filter_map(|p| {
+            let name = p.name.as_deref()?;
+            if is_a2dp_sink_profile(name) {
+                Some((
+                    p.available,
+                    p.priority,
+                    a2dp_profile_tiebreak_rank(name),
+                    name,
+                ))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|(available, priority, rank, _)| (*available, *priority, *rank))
+        .map(|(_, _, _, name)| name.to_string())
+}
+
 fn get_card_info_list_sync() -> Vec<OwnedCardInfo> {
     let (mut mainloop, context) = match pulse_connect() {
         Some(c) => c,
@@ -687,12 +683,19 @@ fn get_card_info_list_sync() -> Vec<OwnedCardInfo> {
                     .iter()
                     .map(|p| OwnedCardProfileInfo {
                         name: p.name.as_ref().map(|n| n.to_string()),
+                        priority: p.priority,
+                        available: p.available,
                     })
                     .collect();
+                let active_profile = item
+                    .active_profile
+                    .as_ref()
+                    .and_then(|p| p.name.as_ref().map(|n| n.to_string()));
                 cards.borrow_mut().push(OwnedCardInfo {
                     index: item.index,
                     proplist: item.proplist.clone(),
                     profiles,
+                    active_profile,
                 });
             }
         }
