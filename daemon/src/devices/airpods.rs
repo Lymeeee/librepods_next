@@ -8,9 +8,11 @@ use bluer::Address;
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 use tokio::task::JoinSet;
 use tokio::time::{sleep, Duration};
+
+pub type AutoRecoverTx = mpsc::UnboundedSender<(u64, Address)>;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AirPodsInformation {
@@ -94,6 +96,7 @@ impl AirPodsDevice {
         mac_address: Address,
         initial_name: String,
         shared_state: SharedState,
+        auto_recover_tx: Option<AutoRecoverTx>,
     ) -> Option<Self> {
         info!("Initializing AirPodsDevice for {} ({})", mac_address, initial_name);
         let mut aacp_manager = AACPManager::new();
@@ -306,7 +309,12 @@ impl AirPodsDevice {
         // Perform AAP handshake sequence
         run_handshake(&aacp_manager, local_settings.stem_control).await;
 
-        // One-shot auto-recovery if AirPods stayed silent right after ACL connect
+        // Battery telemetry watchdog:
+        // 1) After 2s with no battery reading, re-run AAP handshake on the same L2CAP channel.
+        // 2) After 3 more seconds (5s total), if auto_recover_tx is provided, request a one-shot
+        //    full L2CAP rebuild.
+        // 3) Otherwise (already rebuilt once or manually refreshed), wait 2.5s after the 2s retry
+        //    and mark battery_read_failed so the UI shows the full-page refresh prompt.
         {
             let aacp_clone = aacp_manager.clone();
             let state_clone = shared_state.clone();
@@ -317,15 +325,48 @@ impl AirPodsDevice {
                     return;
                 }
                 let snap = state_clone.get_snapshot().await;
-                let missing_core_data = snap.battery_primary < 0
-                    && snap.listening_mode == 0
-                    && snap.model_number.is_empty();
-                if missing_core_data {
+                if snap.battery_primary >= 0 {
+                    return;
+                }
+
+                warn!(
+                    "No AirPods battery telemetry received within 2s for {}; re-running AAP handshake",
+                    snap.address
+                );
+                run_handshake(&aacp_clone, stem_ctrl).await;
+
+                let wait_after_retry = if auto_recover_tx.is_some() {
+                    Duration::from_secs(3)
+                } else {
+                    Duration::from_millis(2500)
+                };
+                sleep(wait_after_retry).await;
+                if !state_clone.is_active_session(session_id).await {
+                    return;
+                }
+                let snap = state_clone.get_snapshot().await;
+                if snap.battery_primary >= 0 {
+                    return;
+                }
+
+                if let Some(tx) = auto_recover_tx {
                     warn!(
-                        "No initial AirPods telemetry received within 2s for {}; re-running AAP handshake",
+                        "Still no battery telemetry for {} after handshake retry; triggering one-shot L2CAP rebuild",
                         snap.address
                     );
-                    run_handshake(&aacp_clone, stem_ctrl).await;
+                    let _ = tx.send((session_id, mac_address));
+                } else {
+                    warn!(
+                        "Battery telemetry still unavailable for {} after recovery; marking battery_read_failed",
+                        snap.address
+                    );
+                    state_clone
+                        .update(|s| {
+                            if s.connected && s.battery_primary < 0 {
+                                s.battery_read_failed = true;
+                            }
+                        })
+                        .await;
                 }
             });
         }

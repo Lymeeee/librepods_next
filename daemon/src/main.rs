@@ -65,6 +65,7 @@ async fn main() {
     let shared_state = SharedState::new();
     let (refresh_tx, mut refresh_rx) =
         mpsc::unbounded_channel::<oneshot::Sender<Result<bool, String>>>();
+    let (auto_recover_tx, mut auto_recover_rx) = mpsc::unbounded_channel::<(u64, Address)>();
 
     // Start Session D-Bus service first so GNOME Shell extension can bind immediately.
     let _dbus_conn = match start_dbus_service(shared_state.clone(), refresh_tx).await {
@@ -97,8 +98,13 @@ async fn main() {
                     let addr = device.address();
                     let name = resolve_device_name(&device).await;
                     info!("Found already-connected AirPods: {} ({})", name, addr);
-                    if let Some(airpods) =
-                        AirPodsDevice::connect(addr, name, shared_state.clone()).await
+                    if let Some(airpods) = AirPodsDevice::connect(
+                        addr,
+                        name,
+                        shared_state.clone(),
+                        Some(auto_recover_tx.clone()),
+                    )
+                    .await
                     {
                         active_devices
                             .lock()
@@ -137,8 +143,13 @@ async fn main() {
                             old.shutdown().await;
                             tokio::time::sleep(Duration::from_millis(250)).await;
                         }
-                        if let Some(airpods) =
-                            AirPodsDevice::connect(address, name, shared_state.clone()).await
+                        if let Some(airpods) = AirPodsDevice::connect(
+                            address,
+                            name,
+                            shared_state.clone(),
+                            Some(auto_recover_tx.clone()),
+                        )
+                        .await
                         {
                             active_devices.lock().await.insert(key, airpods);
                         }
@@ -149,15 +160,19 @@ async fn main() {
                         if let Some(old) = old {
                             old.shutdown().await;
                         }
-                        if shared_state.clear_active_aacp_if(&key).await {
-                            shared_state
-                                .update(|snap| {
+                        let cleared_session = shared_state.clear_active_aacp_if(&key).await;
+                        shared_state
+                            .update(|snap| {
+                                if cleared_session || snap.address.eq_ignore_ascii_case(&key) {
                                     *snap = Default::default();
-                                })
-                                .await;
-                        }
+                                }
+                            })
+                            .await;
                     }
                 }
+            }
+            Some((session_id, addr)) = auto_recover_rx.recv() => {
+                handle_auto_recover(session_id, addr, &active_devices, &shared_state).await;
             }
             Some(reply_tx) = refresh_rx.recv() => {
                 let result = handle_refresh_connection(&active_devices, &shared_state).await;
@@ -228,7 +243,7 @@ async fn handle_refresh_connection(
             }
 
             if let Some(airpods) =
-                AirPodsDevice::connect(addr, name, shared_state.clone()).await
+                AirPodsDevice::connect(addr, name.clone(), shared_state.clone(), None).await
             {
                 active_devices.lock().await.insert(key, airpods);
                 shared_state.force_emit().await;
@@ -238,8 +253,13 @@ async fn handle_refresh_connection(
                 shared_state
                     .update(|snap| {
                         *snap = Default::default();
+                        snap.connected = true;
+                        snap.address = key;
+                        snap.name = name;
+                        snap.battery_read_failed = true;
                     })
                     .await;
+                shared_state.force_emit().await;
                 Err(format!(
                     "AirPods connected in Bluetooth, but failed to establish AAP channel ({})",
                     addr
@@ -264,6 +284,86 @@ async fn handle_refresh_connection(
             shared_state.force_emit().await;
             Ok(false)
         }
+    }
+}
+
+async fn handle_auto_recover(
+    session_id: u64,
+    addr: Address,
+    active_devices: &Arc<Mutex<HashMap<String, AirPodsDevice>>>,
+    shared_state: &SharedState,
+) {
+    if !shared_state.is_active_session(session_id).await {
+        return;
+    }
+    let snap = shared_state.get_snapshot().await;
+    if !snap.connected || snap.battery_primary >= 0 {
+        return;
+    }
+
+    let key = addr.to_string();
+    let name = if snap.name.is_empty() {
+        "AirPods".to_string()
+    } else {
+        snap.name.clone()
+    };
+
+    info!(
+        "Auto-recovering AirPods AAP session for {} ({}) due to missing battery telemetry",
+        name, addr
+    );
+
+    if let Some(old) = active_devices.lock().await.remove(&key) {
+        old.shutdown().await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Verify the device is still connected in BlueZ before rebuilding L2CAP.
+    let still_connected = match bluer::Session::new().await {
+        Ok(session) => match session.default_adapter().await {
+            Ok(adapter) => match adapter.device(addr) {
+                Ok(dev) => dev.is_connected().await.unwrap_or(true),
+                Err(_) => false,
+            },
+            Err(_) => true,
+        },
+        Err(_) => true,
+    };
+
+    if !still_connected {
+        info!(
+            "AirPods {} disconnected from BlueZ during auto-recovery; clearing state",
+            addr
+        );
+        shared_state.clear_active_session().await;
+        shared_state
+            .update(|s| {
+                *s = Default::default();
+            })
+            .await;
+        return;
+    }
+
+    // Pass None for auto_recover_tx so auto-recovery runs at most once per connection.
+    if let Some(airpods) =
+        AirPodsDevice::connect(addr, name.clone(), shared_state.clone(), None).await
+    {
+        active_devices.lock().await.insert(key, airpods);
+    } else {
+        warn!(
+            "Auto-recovery failed to re-establish L2CAP channel for {}; marking battery_read_failed",
+            addr
+        );
+        shared_state.clear_active_session().await;
+        shared_state
+            .update(|s| {
+                *s = Default::default();
+                s.connected = true;
+                s.address = key;
+                s.name = name;
+                s.battery_read_failed = true;
+            })
+            .await;
     }
 }
 

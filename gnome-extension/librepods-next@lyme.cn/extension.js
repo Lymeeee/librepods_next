@@ -4,6 +4,8 @@ import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
+import Pango from 'gi://Pango';
+import PangoCairo from 'gi://PangoCairo';
 import St from 'gi://St';
 import cairo from 'cairo';
 
@@ -37,6 +39,7 @@ const STRINGS = IS_ZH
         charging: '充电中',
         defaultName: 'AirPods',
         openSettings: '打开完整设置',
+        refreshConnection: '刷新连接',
         wearBothHint: '单耳佩戴已锁定通透',
     }
     : {
@@ -52,6 +55,7 @@ const STRINGS = IS_ZH
         charging: 'Charging',
         defaultName: 'AirPods',
         openSettings: 'Open Settings',
+        refreshConnection: 'Refresh Connection',
         wearBothHint: 'Locked (one AirPod)',
     };
 
@@ -118,6 +122,7 @@ function drawBatteryRing(area, level, charging, disconnected, options = {}) {
         minStroke = 2.0,
         insetRatio = 0.03,
         showChargingBolt = false,
+        showText = false,
     } = options;
 
     const cr = area.get_context();
@@ -165,6 +170,35 @@ function drawBatteryRing(area, level, charging, disconnected, options = {}) {
         drawLightningBolt(cr, cx, cy, innerSize, [0.20, 0.82, 0.48, 1.0]);
     }
 
+    if (showText) {
+        const text = disconnected || level < 0
+            ? '--'
+            : `${Math.max(0, Math.min(100, level))}%`;
+        const layout = PangoCairo.create_layout(cr);
+        let desc;
+        try {
+            desc = area.get_theme_node().get_font().copy();
+        } catch {
+            desc = Pango.FontDescription.from_string('Sans');
+        }
+        desc.set_weight(Pango.Weight.BOLD);
+        const fontRatio = text.length >= 4 ? 0.225 : 0.255;
+        desc.set_absolute_size(size * fontRatio * Pango.SCALE);
+        layout.set_font_description(desc);
+        layout.set_text(text, -1);
+
+        // Center using ink extents (not logical line height) so digits sit dead-center inside the ring
+        const [ink] = layout.get_extents();
+        const x = cx - (ink.x + ink.width / 2) / Pango.SCALE;
+        const y = cy - (ink.y + ink.height / 2) / Pango.SCALE;
+
+        cr.save();
+        cr.setSourceRGBA(fg[0], fg[1], fg[2], fg[3]);
+        cr.moveTo(x, y);
+        PangoCairo.show_layout(cr, layout);
+        cr.restore();
+    }
+
     cr.$dispose();
 }
 
@@ -186,6 +220,7 @@ function defaultState() {
         one_bud_anc: false,
         ear_detection_primary: 'unknown',
         ear_detection_secondary: 'unknown',
+        battery_read_failed: false,
     };
 }
 
@@ -208,6 +243,7 @@ export default class LibrePodsNextExtension extends Extension {
         this._state = defaultState();
         this._watchId = 0;
         this._signalSubId = 0;
+        this._refreshing = false;
         this._modeButtons = new Map();
         this._batteryWidgets = {};
 
@@ -246,6 +282,7 @@ export default class LibrePodsNextExtension extends Extension {
         this._maxGIcon = null;
         this._nameLabel = null;
         this._subtitleLabel = null;
+        this._refreshBtn = null;
         this._earbudsRow = null;
         this._headphoneRow = null;
         this._modeStrip = null;
@@ -347,6 +384,19 @@ export default class LibrePodsNextExtension extends Extension {
             visible: false,
         });
 
+        this._refreshBtn = new St.Button({
+            style_class: 'librepods-settings-btn',
+            can_focus: true,
+            visible: false,
+            y_align: Clutter.ActorAlign.CENTER,
+            accessible_name: STRINGS.refreshConnection,
+            child: new St.Icon({
+                icon_name: 'view-refresh-symbolic',
+                style_class: 'librepods-settings-icon',
+            }),
+        });
+        this._refreshBtn.connect('clicked', () => this._onRefreshClicked());
+
         const settingsBtn = new St.Button({
             style_class: 'librepods-settings-btn',
             can_focus: true,
@@ -370,6 +420,7 @@ export default class LibrePodsNextExtension extends Extension {
         titleCol.add_child(this._subtitleLabel);
         headerRow.add_child(iconBadge);
         headerRow.add_child(titleCol);
+        headerRow.add_child(this._refreshBtn);
         headerRow.add_child(settingsBtn);
         rootBox.add_child(headerRow);
 
@@ -459,31 +510,16 @@ export default class LibrePodsNextExtension extends Extension {
             x_align: Clutter.ActorAlign.FILL,
         });
 
-        const ringStack = new St.Widget({
-            layout_manager: new Clutter.BinLayout(),
-            style_class: 'librepods-tile-ring-wrap',
-            x_align: Clutter.ActorAlign.CENTER,
-            y_align: Clutter.ActorAlign.CENTER,
-        });
-
         const ring = new St.DrawingArea({
             style_class: 'librepods-tile-ring',
-            x_expand: true,
-            y_expand: true,
-        });
-        ring.connect('repaint', area => {
-            drawBatteryRing(area, stateRef.level, stateRef.charging, stateRef.disconnected);
-        });
-
-        const pctLabel = new St.Label({
-            text: '--',
-            style_class: 'librepods-tile-pct',
             x_align: Clutter.ActorAlign.CENTER,
             y_align: Clutter.ActorAlign.CENTER,
         });
-
-        ringStack.add_child(ring);
-        ringStack.add_child(pctLabel);
+        ring.connect('repaint', area => {
+            drawBatteryRing(area, stateRef.level, stateRef.charging, stateRef.disconnected, {
+                showText: true,
+            });
+        });
 
         const captionLabel = new St.Label({
             text: title,
@@ -491,13 +527,12 @@ export default class LibrePodsNextExtension extends Extension {
             x_align: Clutter.ActorAlign.CENTER,
         });
 
-        tile.add_child(ringStack);
+        tile.add_child(ring);
         tile.add_child(captionLabel);
 
         return {
             actor: tile,
             ring,
-            pctLabel,
             captionLabel,
             baseTitle: title,
             stateRef,
@@ -511,11 +546,9 @@ export default class LibrePodsNextExtension extends Extension {
         widget.stateRef.disconnected = disconnected;
 
         if (disconnected) {
-            widget.pctLabel.text = '--';
             widget.captionLabel.text = widget.baseTitle;
             widget.actor.add_style_class_name('librepods-battery-tile-dim');
         } else {
-            widget.pctLabel.text = `${data.level}%`;
             widget.captionLabel.text = data.charging
                 ? `${widget.baseTitle} ⚡`
                 : widget.baseTitle;
@@ -547,6 +580,13 @@ export default class LibrePodsNextExtension extends Extension {
         const modelPart = s.model && s.model !== displayName ? s.model : '';
         this._subtitleLabel.text = modelPart;
         this._subtitleLabel.visible = modelPart.length > 0;
+
+        if (this._refreshBtn) {
+            const showRefresh = Boolean(s.battery_read_failed) || s.battery_primary < 0;
+            this._refreshBtn.visible = showRefresh;
+            this._refreshBtn.reactive = !this._refreshing;
+            this._refreshBtn.opacity = this._refreshing ? 120 : 255;
+        }
 
         if (s.is_headphone) {
             this._headerIcon.icon_name = null;
@@ -646,6 +686,34 @@ export default class LibrePodsNextExtension extends Extension {
         } catch (e) {
             console.error('[librepods-next] Failed to parse state JSON:', e);
         }
+    }
+
+    _onRefreshClicked() {
+        if (this._refreshing)
+            return;
+        this._refreshing = true;
+        this._applyState();
+
+        Gio.DBus.session.call(
+            DBUS_NAME,
+            DBUS_PATH,
+            DBUS_IFACE,
+            'RefreshConnection',
+            null,
+            GLib.VariantType.new('(b)'),
+            Gio.DBusCallFlags.NONE,
+            15000,
+            null,
+            (conn, res) => {
+                this._refreshing = false;
+                try {
+                    conn.call_finish(res);
+                } catch (e) {
+                    console.error('[librepods-next] RefreshConnection failed:', e.message);
+                }
+                this._fetchInitialState();
+            }
+        );
     }
 
     _onModeClicked(modeId) {

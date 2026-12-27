@@ -231,10 +231,18 @@ pub async fn start_le_monitor(shared_state: SharedState) -> bluer::Result<()> {
                         parse_ble_battery(BatteryComponent::Case, case_byte),
                     ];
 
-                    // Only mirror BLE battery updates for the currently active/connected device
+                    let has_any_valid_ble = batteries
+                        .iter()
+                        .any(|b| b.status != BatteryStatus::Disconnected);
+
+                    // Only mirror BLE battery updates for the currently active/connected device;
+                    // avoid overwriting valid AACP battery values with an all-disconnected BLE frame.
                     shared_state_clone
                         .update(|snap| {
-                            if snap.connected && snap.address.eq_ignore_ascii_case(&airpods_mac) {
+                            if snap.connected
+                                && snap.address.eq_ignore_ascii_case(&airpods_mac)
+                                && (has_any_valid_ble || snap.battery_primary < 0)
+                            {
                                 snap.apply_battery_info(&batteries);
                             }
                         })

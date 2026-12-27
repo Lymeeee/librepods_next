@@ -103,20 +103,9 @@
     opacity: 0.48;
 }
 
-.librepods-tile-ring-wrap {
-    width: 46px;
-    height: 46px;
-}
-
 .librepods-tile-ring {
     width: 46px;
     height: 46px;
-    color: #ffffff;
-}
-
-.librepods-tile-pct {
-    font-size: 0.78em;
-    font-weight: 700;
     color: #ffffff;
 }
 

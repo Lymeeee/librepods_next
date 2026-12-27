@@ -168,6 +168,8 @@ pub struct AirPodsSnapshot {
     pub auto_connect: bool,
     pub ear_detection_primary: String,
     pub ear_detection_secondary: String,
+    #[serde(default)]
+    pub battery_read_failed: bool,
 }
 
 impl Default for AirPodsSnapshot {
@@ -213,6 +215,7 @@ impl Default for AirPodsSnapshot {
             auto_connect: false,
             ear_detection_primary: "unknown".to_string(),
             ear_detection_secondary: "unknown".to_string(),
+            battery_read_failed: false,
         }
     }
 }
@@ -242,6 +245,7 @@ impl AirPodsSnapshot {
             self.is_headphone = true;
             self.battery_primary = self.battery_headphone.level;
             self.primary_charging = self.battery_headphone.charging;
+            self.battery_read_failed = false;
             return;
         }
 
@@ -257,9 +261,11 @@ impl AirPodsSnapshot {
         if let Some(min_bud) = active_buds.iter().min_by_key(|b| b.level) {
             self.battery_primary = min_bud.level;
             self.primary_charging = active_buds.iter().any(|b| b.charging);
+            self.battery_read_failed = false;
         } else if !self.battery_case.disconnected && self.battery_case.level >= 0 {
             self.battery_primary = self.battery_case.level;
             self.primary_charging = self.battery_case.charging;
+            self.battery_read_failed = false;
         } else {
             self.battery_primary = -1;
             self.primary_charging = false;

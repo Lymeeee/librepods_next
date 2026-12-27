@@ -236,6 +236,8 @@ class LibrePodsWindow(Adw.ApplicationWindow):
         self._syncing_autostart = False
         self._adaptive_debounce_id = 0
         self._chime_debounce_id = 0
+        self._battery_fallback_timer_id = 0
+        self._battery_fallback_triggered = False
         self._watch_id = 0
         self._signal_sub_id = 0
 
@@ -311,6 +313,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
         self._stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.CROSSFADE)
         self._stack.add_named(self._build_daemon_offline_page(), "daemon-offline")
         self._stack.add_named(self._build_disconnected_page(), "disconnected")
+        self._stack.add_named(self._build_battery_failed_page(), "battery-failed")
         self._stack.add_named(self._build_connected_page(), "connected")
         self._stack.set_visible_child_name("daemon-offline")
 
@@ -362,6 +365,24 @@ class LibrePodsWindow(Adw.ApplicationWindow):
         )
         btn.connect("clicked", self._on_open_bt_settings)
         page.set_child(btn)
+        return page
+
+    def _build_battery_failed_page(self) -> Gtk.Widget:
+        page = Adw.StatusPage(
+            icon_name="battery-missing-symbolic",
+            title=tr("未能读取耳机电量", "Unable to Read Battery"),
+            description=tr(
+                "耳机已通过蓝牙连接，但未能获取到电量数据，点击下方按钮以刷新耳机连接。",
+                "AirPods are connected via Bluetooth, but battery data could not be read. Click below to refresh the connection.",
+            ),
+        )
+        self._battery_retry_btn = Gtk.Button(
+            label=tr("刷新耳机连接", "Refresh Connection"),
+            halign=Gtk.Align.CENTER,
+            css_classes=["suggested-action", "pill"],
+        )
+        self._battery_retry_btn.connect("clicked", self._on_refresh_clicked)
+        page.set_child(self._battery_retry_btn)
         return page
 
     def _build_connected_page(self) -> Gtk.Widget:
@@ -711,6 +732,8 @@ class LibrePodsWindow(Adw.ApplicationWindow):
 
     def _on_daemon_vanished(self, _conn, _name):
         self._daemon_present = False
+        self._cancel_battery_fallback_timer()
+        self._battery_fallback_triggered = False
         self._set_refreshing(False)
         if self._signal_sub_id:
             bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
@@ -793,10 +816,19 @@ class LibrePodsWindow(Adw.ApplicationWindow):
             self._refresh_spinner.stop()
             self._refresh_stack.set_visible_child_name("icon")
         self._refresh_btn.set_sensitive(self._daemon_present and not active)
+        if hasattr(self, "_battery_retry_btn"):
+            self._battery_retry_btn.set_sensitive(self._daemon_present and not active)
+            self._battery_retry_btn.set_label(
+                tr("正在刷新连接…", "Refreshing…")
+                if active
+                else tr("刷新耳机连接", "Refresh Connection")
+            )
 
     def _on_refresh_clicked(self, _btn):
         if self._refreshing or not self._daemon_present:
             return
+        self._cancel_battery_fallback_timer()
+        self._battery_fallback_triggered = False
         self._set_refreshing(True)
         bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         bus.call(
@@ -849,25 +881,81 @@ class LibrePodsWindow(Adw.ApplicationWindow):
         s = self._state if state is None else state
         return self._is_single_bud_worn(s) and not bool(s.get("one_bud_anc", False))
 
+    def _has_any_battery(self, state: dict) -> bool:
+        if int(state.get("battery_primary", -1)) >= 0:
+            return True
+        for key in ("battery_headphone", "battery_left", "battery_right", "battery_case"):
+            comp = state.get(key)
+            if isinstance(comp, dict) and not comp.get("disconnected", True) and int(comp.get("level", -1)) >= 0:
+                return True
+        return False
+
+    def _cancel_battery_fallback_timer(self):
+        if self._battery_fallback_timer_id:
+            GLib.source_remove(self._battery_fallback_timer_id)
+            self._battery_fallback_timer_id = 0
+
+    def _schedule_battery_fallback_timer(self):
+        if self._battery_fallback_timer_id or self._battery_fallback_triggered:
+            return
+        self._battery_fallback_timer_id = GLib.timeout_add(
+            11000, self._on_battery_fallback_timeout
+        )
+
+    def _on_battery_fallback_timeout(self):
+        self._battery_fallback_timer_id = 0
+        if (
+            self._daemon_present
+            and not self._refreshing
+            and self._state.get("connected")
+            and not self._has_any_battery(self._state)
+        ):
+            self._battery_fallback_triggered = True
+            self._apply_state()
+        return GLib.SOURCE_REMOVE
+
     # ── UI Synchronization ───────────────────────────────────────────────────
     def _apply_state(self):
         self._refresh_btn.set_sensitive(self._daemon_present and not self._refreshing)
+        if hasattr(self, "_battery_retry_btn"):
+            self._battery_retry_btn.set_sensitive(self._daemon_present and not self._refreshing)
         if not self._daemon_present:
+            self._cancel_battery_fallback_timer()
+            self._battery_fallback_triggered = False
             self._window_title.set_subtitle(tr("后台服务未在运行", "Daemon stopped"))
             self._stack.set_visible_child_name("daemon-offline")
             return
 
         s = self._state
         if not s.get("connected"):
+            self._cancel_battery_fallback_timer()
+            self._battery_fallback_triggered = False
             self._window_title.set_subtitle(tr("未连接", "Disconnected"))
             self._stack.set_visible_child_name("disconnected")
             return
 
+        name = (s.get("name") or "").strip() or "AirPods"
+        model = (s.get("model") or "").strip()
+        self._window_title.set_subtitle(f"{name} {model}" if model and model != name else name)
+
+        has_battery = self._has_any_battery(s)
+        if has_battery:
+            self._cancel_battery_fallback_timer()
+            self._battery_fallback_triggered = False
+        else:
+            battery_failed = bool(s.get("battery_read_failed", False)) or self._battery_fallback_triggered
+            stay_on_failed_while_refreshing = (
+                self._refreshing and self._stack.get_visible_child_name() == "battery-failed"
+            )
+            if battery_failed or stay_on_failed_while_refreshing:
+                self._cancel_battery_fallback_timer()
+                self._stack.set_visible_child_name("battery-failed")
+                return
+            if not self._refreshing:
+                self._schedule_battery_fallback_timer()
+
         self._syncing = True
         try:
-            name = (s.get("name") or "").strip() or "AirPods"
-            model = (s.get("model") or "").strip()
-            self._window_title.set_subtitle(f"{name} {model}" if model and model != name else name)
             self._stack.set_visible_child_name("connected")
 
             if s.get("is_headphone"):
@@ -1117,6 +1205,7 @@ class LibrePodsWindow(Adw.ApplicationWindow):
             self._show_toast(tr(f"无法打开蓝牙设置：{exc}", f"Cannot open Bluetooth settings: {exc}"))
 
     def _on_destroy(self, _win):
+        self._cancel_battery_fallback_timer()
         if self._adaptive_debounce_id:
             GLib.source_remove(self._adaptive_debounce_id)
             self._adaptive_debounce_id = 0
@@ -1167,7 +1256,7 @@ class LibrePodsApp(Adw.Application):
             dlg = Adw.AboutDialog(
                 application_name="LibrePods NEXT",
                 application_icon=APP_ID,
-                version="0.1.4",
+                version="0.1.5",
                 developer_name="Lymeeee",
                 website="https://github.com/Lymeeee/librepods_next",
                 license_type=Gtk.License.GPL_3_0,
@@ -1182,7 +1271,7 @@ class LibrePodsApp(Adw.Application):
                 transient_for=self._window,
                 application_name="LibrePods NEXT",
                 application_icon=APP_ID,
-                version="0.1.4",
+                version="0.1.5",
                 developer_name="Lymeeee",
                 website="https://github.com/Lymeeee/librepods_next",
                 license_type=Gtk.License.GPL_3_0,
