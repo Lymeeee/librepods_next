@@ -17,6 +17,8 @@ use tokio::sync::Mutex;
 
 const APPLE_COMPANY_ID: u16 = 0x004C;
 const PROXIMITY_PAIRING_PREFIX: u8 = 0x07;
+const PROXIMITY_PAIRING_LENGTH: u8 = 0x19;
+const PROXIMITY_PAIRING_PAIRED: u8 = 0x01;
 const LID_POPUP_COOLDOWN: Duration = Duration::from_secs(4);
 const STARTUP_LID_GRACE: Duration = Duration::from_secs(2);
 
@@ -303,7 +305,17 @@ pub async fn start_le_monitor(shared_state: SharedState) -> bluer::Result<()> {
     let pattern = Pattern {
         data_type: 0xFF,
         start_position: 0,
-        content: vec![0x4C, 0x00], // Apple manufacturer ID (0x004C)
+        // Match Apple (0x004C, LE) Proximity Pairing (0x07) paired AirPods frames (len 0x19, mode 0x01).
+        // Even without controller-patterns offload, bluetoothd drops non-matching Apple BLE devices
+        // (Nearby Info 0x10, Find My 0x12, iBeacon 0x02, Handoff 0x0C, etc.) before creating D-Bus
+        // Device1 objects or broadcasting RSSI PropertiesChanged signals.
+        content: vec![
+            0x4C,
+            0x00,
+            PROXIMITY_PAIRING_PREFIX,
+            PROXIMITY_PAIRING_LENGTH,
+            PROXIMITY_PAIRING_PAIRED,
+        ],
     };
 
     let mm = match adapter.monitor().await {
@@ -335,7 +347,7 @@ pub async fn start_le_monitor(shared_state: SharedState) -> bluer::Result<()> {
         }
     };
 
-    info!("Started zero-polling BLE AirPods AdvertisementMonitor");
+    info!("Started zero-polling BLE AirPods AdvertisementMonitor (pattern 4C00071901)");
 
     let monitor_started_at = Instant::now();
     let mut verified_macs: HashMap<Address, String> = HashMap::new();
@@ -354,18 +366,26 @@ pub async fn start_le_monitor(shared_state: SharedState) -> bluer::Result<()> {
                 failed_macs.remove(&devid.device);
             }
             MonitorEvent::DeviceFound(devid) => {
-                let dev = match adapter.device(devid.device) {
+                let addr = devid.device;
+                if failed_macs.contains(&addr) {
+                    continue;
+                }
+                if active_tasks
+                    .get(&addr)
+                    .is_some_and(|handle| !handle.is_finished())
+                {
+                    continue;
+                }
+
+                let dev = match adapter.device(addr) {
                     Ok(d) => d,
                     Err(_) => continue,
                 };
-                let addr = dev.address();
                 let addr_str = addr.to_string();
                 let all_devices = load_devices();
 
                 let matched_airpods_mac = if let Some(mac) = verified_macs.get(&addr) {
                     Some(mac.clone())
-                } else if failed_macs.contains(&addr) {
-                    continue;
                 } else {
                     let mut found_mac = None;
                     let mut has_any_irk = false;

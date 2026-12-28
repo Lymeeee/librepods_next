@@ -376,7 +376,9 @@ fn watch_bluez_connections(tx: mpsc::UnboundedSender<BluetoothLifecycleEvent>) {
         }
     };
 
-    let rule = MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged");
+    let rule = MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged")
+        .with_sender("org.bluez")
+        .with_namespaced_path("/org/bluez");
     let tx_cb = tx.clone();
     if let Err(e) = conn.add_match(rule, move |_: (), conn, msg| {
         let Some(path) = msg.path() else {
