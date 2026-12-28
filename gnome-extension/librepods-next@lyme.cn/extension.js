@@ -23,6 +23,9 @@ const MODE_ANC = 2;
 const MODE_TRANSPARENCY = 3;
 const MODE_ADAPTIVE = 4;
 
+// Matches GNOME Shell's OsdWindow HIDE_TIMEOUT (1500ms) + FADE_TIME (100ms).
+const LID_OSD_GUARD_MS = 1600;
+
 const IS_ZH = GLib.get_language_names().some(lang => lang.startsWith('zh'));
 
 const STRINGS = IS_ZH
@@ -262,7 +265,15 @@ export default class LibrePodsNextExtension extends Extension {
         this._refreshing = false;
         this._modeButtons = new Map();
         this._batteryWidgets = {};
+        this._lidOsdGuardTimerId = 0;
+        this._showingLidOsd = false;
+        this._inManualVolumeScroll = false;
+        this._volumeShowOsdPatch = null;
+        this._volumeScrollPatch = null;
+        this._osdShowPatch = null;
+        this._osdHideAllPatch = null;
 
+        this._installOsdGuards();
         this._buildIndicator();
         this._buildMenu();
         this._applyState();
@@ -277,6 +288,7 @@ export default class LibrePodsNextExtension extends Extension {
     }
 
     disable() {
+        this._restoreOsdGuards();
         if (this._signalSubId) {
             Gio.DBus.session.signal_unsubscribe(this._signalSubId);
             this._signalSubId = 0;
@@ -720,17 +732,163 @@ export default class LibrePodsNextExtension extends Extension {
         this._showNativeOsd(icon, label, level, maxLevel);
     }
 
+    _armLidOsdGuard() {
+        this._clearLidOsdGuard();
+        this._lidOsdGuardTimerId = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT,
+            LID_OSD_GUARD_MS,
+            () => {
+                this._lidOsdGuardTimerId = 0;
+                return GLib.SOURCE_REMOVE;
+            }
+        );
+    }
+
+    _clearLidOsdGuard() {
+        if (this._lidOsdGuardTimerId) {
+            GLib.source_remove(this._lidOsdGuardTimerId);
+            this._lidOsdGuardTimerId = 0;
+        }
+    }
+
+    _patchMethod(obj, prop, makeWrapper) {
+        if (!obj || typeof obj[prop] !== 'function')
+            return null;
+        const hadOwn = Object.prototype.hasOwnProperty.call(obj, prop);
+        const orig = obj[prop];
+        const wrapper = makeWrapper(orig);
+        obj[prop] = wrapper;
+        return {obj, prop, orig, hadOwn, wrapper};
+    }
+
+    _restorePatch(patch) {
+        if (!patch)
+            return;
+        const {obj, prop, orig, hadOwn, wrapper} = patch;
+        try {
+            if (obj[prop] === wrapper) {
+                if (hadOwn)
+                    obj[prop] = orig;
+                else
+                    delete obj[prop];
+            }
+        } catch (e) {
+            console.error(`[librepods-next] Failed to restore ${prop}:`, e);
+        }
+    }
+
+    _installOsdGuards() {
+        const self = this;
+
+        // Suppress automatic headphone/sink-switch volume OSD triggered by
+        // OutputStreamSlider._portChanged() -> showOSD() while the lid-open
+        // battery OSD is on screen. Manual panel volume scrolling goes through
+        // _handleScroll() -> showOSD(), so let it pass through and interrupt.
+        const volumeOutput = Main.panel?.statusArea?.quickSettings?._volumeOutput;
+        const volumeSlider = volumeOutput?._output;
+        if (volumeOutput && volumeSlider && volumeSlider !== this._volumeShowOsdPatch?.obj) {
+            this._restorePatch(this._volumeShowOsdPatch);
+            this._restorePatch(this._volumeScrollPatch);
+            this._volumeShowOsdPatch = null;
+            this._volumeScrollPatch = null;
+
+            this._volumeScrollPatch = this._patchMethod(
+                volumeOutput,
+                '_handleScroll',
+                orig => function (...args) {
+                    const prev = self._inManualVolumeScroll;
+                    self._inManualVolumeScroll = true;
+                    try {
+                        return orig.apply(this, args);
+                    } finally {
+                        self._inManualVolumeScroll = prev;
+                    }
+                }
+            );
+
+            this._volumeShowOsdPatch = this._patchMethod(
+                volumeSlider,
+                'showOSD',
+                orig => function (...args) {
+                    if (self._lidOsdGuardTimerId && !self._inManualVolumeScroll)
+                        return;
+                    return orig.apply(this, args);
+                }
+            );
+        }
+
+        // Release the guard immediately when any other OSD is shown (e.g. manual
+        // volume keys via gsd-media-keys -> ShowOSD, manual volume scroll,
+        // brightness keys) or when OSDs are explicitly hidden.
+        const osd = Main.osdWindowManager;
+        if (osd && osd !== this._osdShowPatch?.obj) {
+            this._restorePatch(this._osdShowPatch);
+            this._restorePatch(this._osdHideAllPatch);
+            this._osdShowPatch = null;
+            this._osdHideAllPatch = null;
+
+            const showProp = typeof osd._showOsdWindow === 'function'
+                ? '_showOsdWindow'
+                : typeof osd.showAll === 'function'
+                    ? 'showAll'
+                    : 'show';
+
+            this._osdShowPatch = this._patchMethod(
+                osd,
+                showProp,
+                orig => function (...args) {
+                    if (!self._showingLidOsd && self._lidOsdGuardTimerId)
+                        self._clearLidOsdGuard();
+                    return orig.apply(this, args);
+                }
+            );
+
+            if (typeof osd.hideAll === 'function') {
+                this._osdHideAllPatch = this._patchMethod(
+                    osd,
+                    'hideAll',
+                    orig => function (...args) {
+                        if (!self._showingLidOsd && self._lidOsdGuardTimerId)
+                            self._clearLidOsdGuard();
+                        return orig.apply(this, args);
+                    }
+                );
+            }
+        }
+    }
+
+    _restoreOsdGuards() {
+        this._clearLidOsdGuard();
+        this._restorePatch(this._volumeShowOsdPatch);
+        this._restorePatch(this._volumeScrollPatch);
+        this._restorePatch(this._osdShowPatch);
+        this._restorePatch(this._osdHideAllPatch);
+        this._volumeShowOsdPatch = null;
+        this._volumeScrollPatch = null;
+        this._osdShowPatch = null;
+        this._osdHideAllPatch = null;
+        this._showingLidOsd = false;
+        this._inManualVolumeScroll = false;
+    }
+
     _showNativeOsd(icon, label, level, maxLevel) {
         const osd = Main.osdWindowManager;
         if (!osd)
             return;
+
+        this._installOsdGuards();
+        this._armLidOsdGuard();
+        this._showingLidOsd = true;
         try {
             if (typeof osd.showAll === 'function')
                 osd.showAll(icon, label, level, maxLevel);
             else if (typeof osd.show === 'function')
                 osd.show(-1, icon, label, level, maxLevel);
         } catch (e) {
+            this._clearLidOsdGuard();
             console.error('[librepods-next] Failed to show OSD:', e);
+        } finally {
+            this._showingLidOsd = false;
         }
     }
 

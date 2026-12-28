@@ -1254,7 +1254,7 @@ class LibrePodsApp(Adw.Application):
             dlg = Adw.AboutDialog(
                 application_name="LibrePods NEXT",
                 application_icon=APP_ID,
-                version="0.1.9",
+                version="0.1.10",
                 developer_name="Lymeeee",
                 website="https://github.com/Lymeeee/librepods_next",
                 license_type=Gtk.License.GPL_3_0,
@@ -1269,7 +1269,7 @@ class LibrePodsApp(Adw.Application):
                 transient_for=self._window,
                 application_name="LibrePods NEXT",
                 application_icon=APP_ID,
-                version="0.1.9",
+                version="0.1.10",
                 developer_name="Lymeeee",
                 website="https://github.com/Lymeeee/librepods_next",
                 license_type=Gtk.License.GPL_3_0,
