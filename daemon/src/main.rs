@@ -297,20 +297,20 @@ async fn handle_auto_recover(
         return;
     }
     let snap = shared_state.get_snapshot().await;
-    if !snap.connected || snap.battery_primary >= 0 {
+    if !snap.connected {
         return;
     }
 
     let key = addr.to_string();
-    let name = if snap.name.is_empty() {
+    let fallback_name = if snap.name.is_empty() {
         "AirPods".to_string()
     } else {
         snap.name.clone()
     };
 
     info!(
-        "Auto-recovering AirPods AAP session for {} ({}) due to missing battery telemetry",
-        name, addr
+        "Performing unconditional post-connect full state refresh for {} ({})",
+        fallback_name, addr
     );
 
     if let Some(old) = active_devices.lock().await.remove(&key) {
@@ -319,20 +319,28 @@ async fn handle_auto_recover(
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     // Verify the device is still connected in BlueZ before rebuilding L2CAP.
-    let still_connected = match bluer::Session::new().await {
+    let (still_connected, resolved_name) = match bluer::Session::new().await {
         Ok(session) => match session.default_adapter().await {
             Ok(adapter) => match adapter.device(addr) {
-                Ok(dev) => dev.is_connected().await.unwrap_or(true),
-                Err(_) => false,
+                Ok(dev) => {
+                    let connected = dev.is_connected().await.unwrap_or(true);
+                    let name = if connected {
+                        resolve_device_name(&dev).await
+                    } else {
+                        fallback_name.clone()
+                    };
+                    (connected, name)
+                }
+                Err(_) => (false, fallback_name.clone()),
             },
-            Err(_) => true,
+            Err(_) => (true, fallback_name.clone()),
         },
-        Err(_) => true,
+        Err(_) => (true, fallback_name.clone()),
     };
 
     if !still_connected {
         info!(
-            "AirPods {} disconnected from BlueZ during auto-recovery; clearing state",
+            "AirPods {} disconnected from BlueZ during post-connect refresh; clearing state",
             addr
         );
         shared_state.clear_active_session().await;
@@ -344,14 +352,15 @@ async fn handle_auto_recover(
         return;
     }
 
-    // Pass None for auto_recover_tx so auto-recovery runs at most once per connection.
+    // Pass None for auto_recover_tx so the unconditional refresh runs exactly once per connection.
     if let Some(airpods) =
-        AirPodsDevice::connect(addr, name.clone(), shared_state.clone(), None).await
+        AirPodsDevice::connect(addr, resolved_name.clone(), shared_state.clone(), None).await
     {
         active_devices.lock().await.insert(key, airpods);
+        shared_state.force_emit().await;
     } else {
         warn!(
-            "Auto-recovery failed to re-establish L2CAP channel for {}; marking battery_read_failed",
+            "Post-connect refresh failed to re-establish L2CAP channel for {}; marking battery_read_failed",
             addr
         );
         shared_state.clear_active_session().await;
@@ -360,10 +369,11 @@ async fn handle_auto_recover(
                 *s = Default::default();
                 s.connected = true;
                 s.address = key;
-                s.name = name;
+                s.name = resolved_name;
                 s.battery_read_failed = true;
             })
             .await;
+        shared_state.force_emit().await;
     }
 }
 

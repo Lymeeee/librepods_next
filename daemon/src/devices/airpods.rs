@@ -309,12 +309,14 @@ impl AirPodsDevice {
         // Perform AAP handshake sequence
         run_handshake(&aacp_manager, local_settings.stem_control).await;
 
-        // Battery telemetry watchdog:
-        // 1) After 2s with no battery reading, re-run AAP handshake on the same L2CAP channel.
-        // 2) After 3 more seconds (5s total), if auto_recover_tx is provided, request a one-shot
-        //    full L2CAP rebuild.
-        // 3) Otherwise (already rebuilt once or manually refreshed), wait 2.5s after the 2s retry
-        //    and mark battery_read_failed so the UI shows the full-page refresh prompt.
+        // Post-connect refresh / battery telemetry watchdog:
+        // 1) For an initial connection (auto_recover_tx is Some), wait briefly for ACL/profile
+        //    negotiation to settle and then unconditionally trigger a one-shot full L2CAP + AAP
+        //    session refresh — even if battery telemetry already arrived (BLE or partial AACP
+        //    can populate battery while ear detection / listening mode state is still stale).
+        // 2) For the refreshed session (auto_recover_tx is None), keep the battery telemetry
+        //    watchdog: retry handshake after 2s if missing, and mark battery_read_failed after
+        //    2.5s more so the UI offers manual refresh.
         {
             let aacp_clone = aacp_manager.clone();
             let state_clone = shared_state.clone();
@@ -325,6 +327,16 @@ impl AirPodsDevice {
                     return;
                 }
                 let snap = state_clone.get_snapshot().await;
+
+                if let Some(tx) = auto_recover_tx {
+                    info!(
+                        "Triggering unconditional post-connect full state refresh for {}",
+                        snap.address
+                    );
+                    let _ = tx.send((session_id, mac_address));
+                    return;
+                }
+
                 if snap.battery_primary >= 0 {
                     return;
                 }
@@ -335,12 +347,7 @@ impl AirPodsDevice {
                 );
                 run_handshake(&aacp_clone, stem_ctrl).await;
 
-                let wait_after_retry = if auto_recover_tx.is_some() {
-                    Duration::from_secs(3)
-                } else {
-                    Duration::from_millis(2500)
-                };
-                sleep(wait_after_retry).await;
+                sleep(Duration::from_millis(2500)).await;
                 if !state_clone.is_active_session(session_id).await {
                     return;
                 }
@@ -349,25 +356,17 @@ impl AirPodsDevice {
                     return;
                 }
 
-                if let Some(tx) = auto_recover_tx {
-                    warn!(
-                        "Still no battery telemetry for {} after handshake retry; triggering one-shot L2CAP rebuild",
-                        snap.address
-                    );
-                    let _ = tx.send((session_id, mac_address));
-                } else {
-                    warn!(
-                        "Battery telemetry still unavailable for {} after recovery; marking battery_read_failed",
-                        snap.address
-                    );
-                    state_clone
-                        .update(|s| {
-                            if s.connected && s.battery_primary < 0 {
-                                s.battery_read_failed = true;
-                            }
-                        })
-                        .await;
-                }
+                warn!(
+                    "Battery telemetry still unavailable for {} after recovery; marking battery_read_failed",
+                    snap.address
+                );
+                state_clone
+                    .update(|s| {
+                        if s.connected && s.battery_primary < 0 {
+                            s.battery_read_failed = true;
+                        }
+                    })
+                    .await;
             });
         }
 
