@@ -1,9 +1,9 @@
 use crate::bluetooth::aacp::{
-    AACPEvent, AACPManager, AirPodsLEKeys, ControlCommandIdentifiers, ProximityKeyType,
-    StemPressType,
+    AACPEvent, AACPManager, AirPodsLEKeys, BatteryComponent, BatteryStatus,
+    ControlCommandIdentifiers, ProximityKeyType, StemPressType,
 };
 use crate::media_controller::MediaController;
-use crate::state::{load_auto_connect_pref, LocalAppSettings, SharedState};
+use crate::state::{load_auto_connect_pref, AacpCaseSignal, LocalAppSettings, SharedState};
 use bluer::Address;
 use log::{debug, error, info, warn};
 use serde::{Deserialize, Serialize};
@@ -213,6 +213,20 @@ impl AirPodsDevice {
                     }
                     match event {
                         AACPEvent::BatteryInfo(battery_info) => {
+                            if let Some(case_info) = battery_info
+                                .iter()
+                                .find(|b| b.component == BatteryComponent::Case)
+                            {
+                                if case_info.status == BatteryStatus::Disconnected {
+                                    state_clone.emit_aacp_case(AacpCaseSignal::CaseClosed {
+                                        address: addr_events.clone(),
+                                    });
+                                } else {
+                                    state_clone.emit_aacp_case(AacpCaseSignal::CaseOpen {
+                                        address: addr_events.clone(),
+                                    });
+                                }
+                            }
                             state_clone
                                 .update(|snap| {
                                     snap.apply_battery_info(&battery_info);
@@ -290,6 +304,9 @@ impl AirPodsDevice {
                         AACPEvent::Disconnected => {
                             info!("AACP link disconnected for {}", addr_events);
                             if state_clone.clear_active_session_if_id(session_id).await {
+                                state_clone.emit_aacp_case(AacpCaseSignal::Disconnected {
+                                    address: addr_events.clone(),
+                                });
                                 state_clone
                                     .update(|snap| {
                                         *snap = Default::default();
@@ -379,7 +396,9 @@ impl AirPodsDevice {
 
     pub async fn shutdown(&self) {
         info!("Shutting down AirPodsDevice for {}", self.mac_address);
-        self.aacp_manager.disconnect().await;
+        // Abort internal event tasks before closing L2CAP so a local reconnect/refresh
+        // shutdown never emits a spurious remote AACPEvent::Disconnected signal.
         self.tasks.lock().await.shutdown().await;
+        self.aacp_manager.disconnect().await;
     }
 }

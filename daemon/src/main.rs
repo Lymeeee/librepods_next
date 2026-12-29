@@ -9,7 +9,7 @@ use crate::bluetooth::discovery::{find_connected_airpods, AIRPODS_AAP_UUID};
 use crate::bluetooth::le::start_le_monitor;
 use crate::dbus_service::start_dbus_service;
 use crate::devices::airpods::AirPodsDevice;
-use crate::state::SharedState;
+use crate::state::{AacpCaseSignal, SharedState};
 use bluer::Address;
 use clap::Parser;
 use dbus::arg::{RefArg, Variant};
@@ -160,6 +160,9 @@ async fn main() {
                         if let Some(old) = old {
                             old.shutdown().await;
                         }
+                        shared_state.emit_aacp_case(AacpCaseSignal::Disconnected {
+                            address: key.clone(),
+                        });
                         let cleared_session = shared_state.clear_active_aacp_if(&key).await;
                         shared_state
                             .update(|snap| {

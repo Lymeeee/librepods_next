@@ -1,6 +1,6 @@
 use crate::bluetooth::aacp::{BatteryComponent, BatteryInfo, BatteryStatus};
 use crate::devices::enums::{DeviceData, DeviceInformation, DeviceType};
-use crate::state::{LidOpenedEvent, SharedState};
+use crate::state::{AacpCaseSignal, LidClosedEvent, LidOpenedEvent, SharedState};
 use crate::utils::{ah, get_devices_path, get_preferences_path};
 use aes::cipher::{Array, BlockCipherDecrypt, KeyInit};
 use aes::Aes128;
@@ -19,18 +19,23 @@ const PROXIMITY_PAIRING_LENGTH: u8 = 0x19;
 const PROXIMITY_PAIRING_PAIRED: u8 = 0x01;
 
 /// Minimum interval between two emitted lid-open OSD popups for the same AirPods.
-/// Short enough for rapid close->reopen interactions (GNOME OSD lasts ~1.6s) while
-/// still guarding against lid-hinge bounce.
 const LID_POPUP_COOLDOWN: Duration = Duration::from_secs(2);
 
 /// Suppress initial lid-open frames briefly right after daemon startup.
 const STARTUP_LID_GRACE: Duration = Duration::from_secs(2);
 
-/// When the case lid closes, AirPods often stop advertising before BlueZ delivers
-/// a `lid_open = false` PropertiesChanged frame. If no valid in-case lid-open
-/// heartbeat arrives within this window, treat the lid as closed so the next open
-/// triggers reliably even when `lid_counter` repeats (e.g. stays at 1).
-const LID_SILENCE_CLOSE_TIMEOUT: Duration = Duration::from_secs(4);
+/// When NOT connected via AACP, BlueZ background scanning on hardware-offloaded
+/// controllers can space repeat advertisements by ~5-11s while the lid stays open.
+/// Use an 18s silence window so a continuously-open lid never falsely expires and
+/// re-triggers, while still auto-closing when the lid shuts without a Closed frame.
+const LID_SILENCE_CLOSE_TIMEOUT: Duration = Duration::from_secs(18);
+
+/// Brief debounce for AACP `Case: Disconnected` before emitting `LidClosed`,
+/// avoiding flicker from transient 100ms reconnect packets while closing within <1s.
+const AACP_CASE_CLOSE_DEBOUNCE: Duration = Duration::from_millis(600);
+
+/// Periodic watchdog tick for AACP close debounce and BLE silence close detection.
+const WATCHDOG_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Apple-like proximity gate (dBm). Desk / arm's-reach distance is typically
 /// -35 to -72 dBm; across-the-room / backpack is typically <= -78 dBm.
@@ -64,6 +69,13 @@ enum LidObservation {
     Closed { counter: u8 },
     /// Out-of-case earbud frame or missing case telemetry; ignore for lid state.
     Ignore,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LidEvalAction {
+    None,
+    EmitOpened,
+    EmitClosed,
 }
 
 impl ProximityFrame {
@@ -114,34 +126,83 @@ struct LidTrackerEntry {
     last_open_seen: Option<Instant>,
     last_emitted: Option<Instant>,
     emitted_for_current_open: bool,
+    /// True while AACP confirms the charging case is actively reporting battery
+    /// over L2CAP (which guarantees the lid is physically open with >=1 bud in case).
+    aacp_case_open: bool,
+    /// Timestamp when AACP reported `Case: Disconnected` while `is_open` was true.
+    pending_aacp_close_since: Option<Instant>,
 }
 
 impl LidTrackerEntry {
-    fn expire_if_silent(&mut self, now: Instant) {
-        if self.is_open {
-            if let Some(last_seen) = self.last_open_seen {
-                if now.duration_since(last_seen) >= LID_SILENCE_CLOSE_TIMEOUT {
-                    self.is_open = false;
-                    self.emitted_for_current_open = false;
-                    self.last_open_seen = None;
-                }
-            }
-        }
+    fn close_open_session(&mut self) -> bool {
+        let should_emit_closed = self.is_open && self.emitted_for_current_open;
+        self.is_open = false;
+        self.emitted_for_current_open = false;
+        self.last_open_seen = None;
+        self.pending_aacp_close_since = None;
+        should_emit_closed
     }
 
-    fn record_open_heartbeat(&mut self, now: Instant) {
+    fn expire_if_silent(&mut self, now: Instant) -> bool {
+        if !self.is_open || self.aacp_case_open {
+            return false;
+        }
+        if let Some(last_seen) = self.last_open_seen {
+            if now.duration_since(last_seen) >= LID_SILENCE_CLOSE_TIMEOUT {
+                return self.close_open_session();
+            }
+        }
+        false
+    }
+
+    fn record_open_heartbeat(&mut self, now: Instant) -> bool {
         if self.is_open {
-            self.expire_if_silent(now);
+            if self.expire_if_silent(now) {
+                return true;
+            }
             if self.is_open {
                 self.last_open_seen = Some(now);
             }
         }
+        false
     }
 
-    fn mark_closed_from_device_lost(&mut self) {
-        self.is_open = false;
-        self.emitted_for_current_open = false;
-        self.last_open_seen = None;
+    fn mark_closed_from_device_lost(&mut self) -> bool {
+        if self.aacp_case_open {
+            return false;
+        }
+        self.close_open_session()
+    }
+
+    fn on_aacp_case_open(&mut self, now: Instant) {
+        self.aacp_case_open = true;
+        self.pending_aacp_close_since = None;
+        if self.is_open {
+            self.last_open_seen = Some(now);
+        }
+    }
+
+    fn on_aacp_case_closed(&mut self, now: Instant) {
+        self.aacp_case_open = false;
+        if self.is_open && self.pending_aacp_close_since.is_none() {
+            self.pending_aacp_close_since = Some(now);
+        }
+    }
+
+    fn on_aacp_disconnected(&mut self) -> bool {
+        self.aacp_case_open = false;
+        self.close_open_session()
+    }
+
+    fn tick_watchdog(&mut self, now: Instant) -> bool {
+        if !self.aacp_case_open {
+            if let Some(since) = self.pending_aacp_close_since {
+                if now.duration_since(since) >= AACP_CASE_CLOSE_DEBOUNCE {
+                    return self.close_open_session();
+                }
+            }
+        }
+        self.expire_if_silent(now)
     }
 
     fn evaluate(
@@ -150,17 +211,25 @@ impl LidTrackerEntry {
         rssi: Option<i16>,
         now: Instant,
         startup_grace_active: bool,
-    ) -> bool {
-        self.expire_if_silent(now);
+    ) -> LidEvalAction {
+        let expired_closed = self.expire_if_silent(now);
 
         match obs {
-            LidObservation::Ignore => false,
+            LidObservation::Ignore => {
+                if expired_closed {
+                    LidEvalAction::EmitClosed
+                } else {
+                    LidEvalAction::None
+                }
+            }
             LidObservation::Closed { counter } => {
-                self.is_open = false;
-                self.emitted_for_current_open = false;
                 self.last_counter = counter;
-                self.last_open_seen = None;
-                false
+                let closed_now = self.close_open_session();
+                if expired_closed || closed_now {
+                    LidEvalAction::EmitClosed
+                } else {
+                    LidEvalAction::None
+                }
             }
             LidObservation::Open { counter } => {
                 let rssi_ok = rssi.map_or(true, |r| r >= LID_POPUP_MIN_RSSI);
@@ -172,22 +241,27 @@ impl LidTrackerEntry {
                     self.is_open = true;
                     self.last_counter = counter;
                     self.last_open_seen = Some(now);
+                    self.pending_aacp_close_since = None;
 
                     if startup_grace_active {
                         self.emitted_for_current_open = true;
-                        return false;
+                        return LidEvalAction::None;
                     }
                     if !rssi_ok {
                         self.emitted_for_current_open = false;
-                        return false;
+                        return if expired_closed {
+                            LidEvalAction::EmitClosed
+                        } else {
+                            LidEvalAction::None
+                        };
                     }
                     if cooldown_ok {
                         self.emitted_for_current_open = true;
                         self.last_emitted = Some(now);
-                        true
+                        LidEvalAction::EmitOpened
                     } else {
                         self.emitted_for_current_open = true;
-                        false
+                        LidEvalAction::None
                     }
                 } else {
                     self.last_open_seen = Some(now);
@@ -195,27 +269,27 @@ impl LidTrackerEntry {
                     if !self.emitted_for_current_open {
                         if startup_grace_active {
                             self.emitted_for_current_open = true;
-                            return false;
+                            return LidEvalAction::None;
                         }
                         if rssi_ok && cooldown_ok {
                             self.last_counter = counter;
                             self.emitted_for_current_open = true;
                             self.last_emitted = Some(now);
-                            return true;
+                            return LidEvalAction::EmitOpened;
                         }
-                        return false;
+                        return LidEvalAction::None;
                     }
 
-                    // Fast close->reopen within LID_SILENCE_CLOSE_TIMEOUT where the brief
-                    // closed frame was missed: only accept a strict +1 (mod 8) step so a
-                    // stale/secondary RPA reporting a lower counter cannot cause ping-pong.
+                    // Fast close->reopen where the brief closed frame was missed:
+                    // only accept a strict +1 (mod 8) counter step so a stale/secondary
+                    // RPA reporting a lower counter cannot cause ping-pong.
                     let forward_delta = (counter + 8 - self.last_counter) & 0x07;
                     if forward_delta == 1 && !startup_grace_active && rssi_ok && cooldown_ok {
                         self.last_counter = counter;
                         self.last_emitted = Some(now);
-                        true
+                        LidEvalAction::EmitOpened
                     } else {
-                        false
+                        LidEvalAction::None
                     }
                 }
             }
@@ -416,6 +490,13 @@ fn parse_proximity_frame(
     })
 }
 
+fn emit_lid_closed_event(shared_state: &SharedState, airpods_mac: &str, reason: &str) {
+    info!("BLE lid closed for {} ({})", airpods_mac, reason);
+    shared_state.emit_lid_closed(LidClosedEvent {
+        address: airpods_mac.to_string(),
+    });
+}
+
 async fn maybe_emit_lid_from_frame(
     frame: &ProximityFrame,
     rssi: Option<i16>,
@@ -429,54 +510,60 @@ async fn maybe_emit_lid_from_frame(
     let now = Instant::now();
     let startup_grace_active = monitor_started_at.elapsed() < STARTUP_LID_GRACE;
 
-    let should_emit_lid = {
+    let action = {
         let mut tracker = lid_tracker.lock().await;
         let key = airpods_mac.to_uppercase();
         let entry = tracker.entry(key).or_default();
         entry.evaluate(obs, rssi, now, startup_grace_active)
     };
 
-    if should_emit_lid {
-        let snap = shared_state.get_snapshot().await;
-        let display_name = if snap.connected
-            && snap.address.eq_ignore_ascii_case(airpods_mac)
-            && !snap.name.trim().is_empty()
-        {
-            snap.name.trim().to_string()
-        } else {
-            fallback_name.to_string()
-        };
+    match action {
+        LidEvalAction::EmitOpened => {
+            let snap = shared_state.get_snapshot().await;
+            let display_name = if snap.connected
+                && snap.address.eq_ignore_ascii_case(airpods_mac)
+                && !snap.name.trim().is_empty()
+            {
+                snap.name.trim().to_string()
+            } else {
+                fallback_name.to_string()
+            };
 
-        info!(
-            "BLE lid opened for {} ({}): case={}%, L={}%, R={}%, counter={}, rssi={:?}",
-            display_name,
-            airpods_mac,
-            frame.case_level,
-            frame.left_level,
-            frame.right_level,
-            frame.lid_counter,
-            rssi
-        );
-        shared_state.emit_lid_opened(LidOpenedEvent {
-            address: airpods_mac.to_string(),
-            name: display_name,
-            is_headphone: frame.is_headphone,
-            case_battery: frame.case_level,
-            left_battery: frame.left_level,
-            right_battery: frame.right_level,
-            lid_counter: frame.lid_counter,
-        });
-    } else {
-        debug!(
-            "BLE lid frame for {}: obs={:?}, in_case={}, raw_open={}, case={}%, counter={}, rssi={:?} -> suppressed",
-            airpods_mac,
-            obs,
-            frame.is_this_pod_in_case,
-            frame.raw_lid_open,
-            frame.case_level,
-            frame.lid_counter,
-            rssi
-        );
+            info!(
+                "BLE lid opened for {} ({}): case={}%, L={}%, R={}%, counter={}, rssi={:?}",
+                display_name,
+                airpods_mac,
+                frame.case_level,
+                frame.left_level,
+                frame.right_level,
+                frame.lid_counter,
+                rssi
+            );
+            shared_state.emit_lid_opened(LidOpenedEvent {
+                address: airpods_mac.to_string(),
+                name: display_name,
+                is_headphone: frame.is_headphone,
+                case_battery: frame.case_level,
+                left_battery: frame.left_level,
+                right_battery: frame.right_level,
+                lid_counter: frame.lid_counter,
+            });
+        }
+        LidEvalAction::EmitClosed => {
+            emit_lid_closed_event(shared_state, airpods_mac, "BLE closed frame");
+        }
+        LidEvalAction::None => {
+            debug!(
+                "BLE lid frame for {}: obs={:?}, in_case={}, raw_open={}, case={}%, counter={}, rssi={:?} -> suppressed",
+                airpods_mac,
+                obs,
+                frame.is_this_pod_in_case,
+                frame.raw_lid_open,
+                frame.case_level,
+                frame.lid_counter,
+                rssi
+            );
+        }
     }
 }
 
@@ -524,11 +611,7 @@ async fn process_manufacturer_data(
                 st.last_obs_open = true;
                 st.last_open_frame = Some(frame.clone());
             }
-            LidObservation::Closed { .. } => {
-                st.last_obs_open = false;
-                st.last_open_frame = None;
-            }
-            LidObservation::Ignore => {
+            LidObservation::Closed { .. } | LidObservation::Ignore => {
                 st.last_obs_open = false;
                 st.last_open_frame = None;
             }
@@ -652,7 +735,7 @@ pub async fn start_le_monitor(shared_state: SharedState) -> bluer::Result<()> {
 
     // Leave BlueZ RSSI threshold/timeout fields unset so BlueZ invokes DeviceFound
     // immediately (0s delay, sampling_period=All) on matching advertisements; we
-    // perform proximity RSSI gating and silence-based lid-close detection locally.
+    // perform proximity RSSI gating and lid-close detection locally using BLE + AACP.
     let mut monitor_handle = match mm
         .register(Monitor {
             monitor_type: bluer::monitor::Type::OrPatterns,
@@ -681,281 +764,302 @@ pub async fn start_le_monitor(shared_state: SharedState) -> bluer::Result<()> {
     let lid_tracker = Arc::new(Mutex::new(HashMap::<String, LidTrackerEntry>::new()));
     let rpa_states = Arc::new(Mutex::new(HashMap::<Address, RpaRuntimeState>::new()));
 
-    while let Some(mevt) = monitor_handle.next().await {
-        match mevt {
-            MonitorEvent::DeviceLost(devid) => {
-                if let Some(handle) = active_tasks.remove(&devid.device) {
-                    handle.abort();
-                }
-                let lost_mac = verified_macs.remove(&devid.device);
-                failed_macs.remove(&devid.device);
+    let mut aacp_case_rx = shared_state.subscribe_aacp_case();
+    let mut watchdog = tokio::time::interval(WATCHDOG_INTERVAL);
+    watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    loop {
+        tokio::select! {
+            _ = watchdog.tick() => {
                 let now = Instant::now();
-                let still_has_open_rpa = {
-                    let mut states = rpa_states.lock().await;
-                    states.remove(&devid.device);
-                    if let Some(ref mac) = lost_mac {
-                        states.values().any(|st| {
-                            st.airpods_mac.eq_ignore_ascii_case(mac)
-                                && st.last_obs_open
-                                && now.duration_since(st.last_packet_at) < LID_SILENCE_CLOSE_TIMEOUT
+                let closed_macs: Vec<String> = {
+                    let mut tracker = lid_tracker.lock().await;
+                    tracker
+                        .iter_mut()
+                        .filter_map(|(mac, entry)| {
+                            if entry.tick_watchdog(now) {
+                                Some(mac.clone())
+                            } else {
+                                None
+                            }
                         })
-                    } else {
-                        false
-                    }
+                        .collect()
                 };
-
-                if let Some(mac) = lost_mac {
-                    if !still_has_open_rpa {
-                        let mut tracker = lid_tracker.lock().await;
-                        if let Some(entry) = tracker.get_mut(&mac.to_uppercase()) {
-                            entry.mark_closed_from_device_lost();
+                for mac in closed_macs {
+                    emit_lid_closed_event(&shared_state, &mac, "lid close watchdog");
+                }
+            }
+            aacp_res = aacp_case_rx.recv() => {
+                if let Ok(signal) = aacp_res {
+                    let now = Instant::now();
+                    match signal {
+                        AacpCaseSignal::CaseOpen { address } => {
+                            let mut tracker = lid_tracker.lock().await;
+                            let entry = tracker.entry(address.to_uppercase()).or_default();
+                            entry.on_aacp_case_open(now);
+                        }
+                        AacpCaseSignal::CaseClosed { address } => {
+                            let mut tracker = lid_tracker.lock().await;
+                            if let Some(entry) = tracker.get_mut(&address.to_uppercase()) {
+                                entry.on_aacp_case_closed(now);
+                            }
+                        }
+                        AacpCaseSignal::Disconnected { address } => {
+                            let emitted_closed = {
+                                let mut tracker = lid_tracker.lock().await;
+                                tracker
+                                    .get_mut(&address.to_uppercase())
+                                    .is_some_and(|entry| entry.on_aacp_disconnected())
+                            };
+                            if emitted_closed {
+                                emit_lid_closed_event(&shared_state, &address, "AACP/BT disconnected");
+                            }
                         }
                     }
                 }
             }
-            MonitorEvent::DeviceFound(devid) => {
-                let addr = devid.device;
-                if failed_macs.contains(&addr) {
-                    continue;
-                }
+            maybe_evt = monitor_handle.next() => {
+                let Some(mevt) = maybe_evt else {
+                    break;
+                };
+                match mevt {
+                    MonitorEvent::DeviceLost(devid) => {
+                        if let Some(handle) = active_tasks.remove(&devid.device) {
+                            handle.abort();
+                        }
+                        let lost_mac = verified_macs.remove(&devid.device);
+                        failed_macs.remove(&devid.device);
 
-                // When RSSI parameters are unset on the BlueZ AdvertisementMonitor, BlueZ
-                // invokes DeviceFound on every matching advertisement. Use repeat DeviceFound
-                // events on an already-tracked RPA both as a zero-overhead lid-open heartbeat
-                // and to catch same-RPA lid re-opens whose ManufacturerData bytes didn't change.
-                if active_tasks
-                    .get(&addr)
-                    .is_some_and(|handle| !handle.is_finished())
-                {
-                    if let Some(airpods_mac) = verified_macs.get(&addr).cloned() {
                         let now = Instant::now();
-                        let (gap, last_obs_open, poll_allowed, cached_rssi) = {
+                        let still_has_open_rpa = {
                             let mut states = rpa_states.lock().await;
-                            if let Some(st) = states.get_mut(&addr) {
-                                let gap = now.duration_since(st.last_packet_at);
-                                st.last_packet_at = now;
-                                let poll_allowed = st.last_poll_at.map_or(true, |t| {
-                                    now.duration_since(t) >= RECHECK_MIN_INTERVAL
-                                });
-                                if gap >= LID_SILENCE_CLOSE_TIMEOUT {
-                                    st.last_obs_open = false;
-                                    st.last_open_frame = None;
-                                }
-                                (gap, st.last_obs_open, poll_allowed, st.last_rssi)
+                            states.remove(&devid.device);
+                            if let Some(ref mac) = lost_mac {
+                                states.values().any(|st| {
+                                    st.airpods_mac.eq_ignore_ascii_case(mac)
+                                        && st.last_obs_open
+                                        && now.duration_since(st.last_packet_at)
+                                            < LID_SILENCE_CLOSE_TIMEOUT
+                                })
                             } else {
-                                (LID_SILENCE_CLOSE_TIMEOUT, false, true, None)
+                                false
                             }
                         };
 
-                        let needs_recheck = {
-                            let mut tracker = lid_tracker.lock().await;
-                            let key = airpods_mac.to_uppercase();
-                            if let Some(entry) = tracker.get_mut(&key) {
-                                if gap < LID_SILENCE_CLOSE_TIMEOUT && last_obs_open {
-                                    entry.record_open_heartbeat(now);
-                                    !entry.emitted_for_current_open
-                                } else {
-                                    entry.expire_if_silent(now);
-                                    !entry.is_open || !entry.emitted_for_current_open
-                                }
-                            } else {
-                                true
-                            }
-                        };
-
-                        if needs_recheck && poll_allowed {
-                            {
-                                let mut states = rpa_states.lock().await;
-                                if let Some(st) = states.get_mut(&addr) {
-                                    st.last_poll_at = Some(now);
-                                }
-                            }
-                            if let Ok(dev) = adapter.device(addr) {
-                                let rssi = dev.rssi().await.ok().flatten().or(cached_rssi);
-                                if let Ok(Some(data)) = dev.manufacturer_data().await {
-                                    let all_devices = load_devices();
-                                    let fallback_name =
-                                        resolve_saved_name(&all_devices, &airpods_mac);
-                                    let matched_enc_key =
-                                        resolve_enc_key(&all_devices, &airpods_mac);
-                                    process_manufacturer_data(
-                                        &data,
-                                        addr,
-                                        rssi,
-                                        &airpods_mac,
-                                        &fallback_name,
-                                        matched_enc_key,
-                                        &shared_state,
-                                        &auto_connect_cooldown,
-                                        &lid_tracker,
-                                        &rpa_states,
-                                        monitor_started_at,
-                                    )
-                                    .await;
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                let dev = match adapter.device(addr) {
-                    Ok(d) => d,
-                    Err(_) => continue,
-                };
-                let addr_str = addr.to_string();
-                let all_devices = load_devices();
-
-                let matched_airpods_mac = if let Some(mac) = verified_macs.get(&addr) {
-                    Some(mac.clone())
-                } else {
-                    let mut found_mac = None;
-                    let mut has_any_irk = false;
-                    for (airpods_mac, device_data) in &all_devices {
-                        if device_data.type_ == DeviceType::AirPods {
-                            if let Some(DeviceInformation::AirPods(info)) = &device_data.information
-                            {
-                                if let Ok(irk_bytes) = hex::decode(&info.le_keys.irk) {
-                                    if irk_bytes.len() == 16 {
-                                        has_any_irk = true;
-                                        let irk: [u8; 16] =
-                                            irk_bytes.as_slice().try_into().unwrap();
-                                        if verify_rpa(&addr_str, &irk) {
-                                            info!(
-                                                "Matched BLE RPA {} to AirPods {}",
-                                                addr, airpods_mac
-                                            );
-                                            verified_macs.insert(addr, airpods_mac.clone());
-                                            found_mac = Some(airpods_mac.clone());
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if found_mac.is_none() {
-                        if has_any_irk {
-                            if failed_macs.len() > 2048 {
-                                failed_macs.clear();
-                            }
-                            failed_macs.insert(addr);
-                        }
-                        continue;
-                    }
-                    found_mac
-                };
-
-                let Some(airpods_mac) = matched_airpods_mac else {
-                    continue;
-                };
-
-                let fallback_name = resolve_saved_name(&all_devices, &airpods_mac);
-                let matched_enc_key = resolve_enc_key(&all_devices, &airpods_mac);
-
-                let Ok(mut events) = dev.events().await else {
-                    continue;
-                };
-
-                let initial_rssi = dev.rssi().await.ok().flatten();
-
-                // Capture the initial advertisement frame already cached on the Device before
-                // the PropertyChanged stream starts, so a fresh-RPA lid-open packet is not missed.
-                if let Ok(Some(initial_data)) = dev.manufacturer_data().await {
-                    process_manufacturer_data(
-                        &initial_data,
-                        addr,
-                        initial_rssi,
-                        &airpods_mac,
-                        &fallback_name,
-                        matched_enc_key,
-                        &shared_state,
-                        &auto_connect_cooldown,
-                        &lid_tracker,
-                        &rpa_states,
-                        monitor_started_at,
-                    )
-                    .await;
-                }
-
-                if let Some(old_handle) = active_tasks.remove(&addr) {
-                    old_handle.abort();
-                }
-
-                let shared_state_clone = shared_state.clone();
-                let auto_connect_clone = Arc::clone(&auto_connect_cooldown);
-                let lid_tracker_clone = Arc::clone(&lid_tracker);
-                let rpa_states_clone = Arc::clone(&rpa_states);
-                let dev_clone = dev.clone();
-
-                let handle = tokio::spawn(async move {
-                    while let Some(ev) = events.next().await {
-                        match ev {
-                            bluer::DeviceEvent::PropertyChanged(
-                                bluer::DeviceProperty::ManufacturerData(data),
-                            ) => {
-                                let cached_rssi = {
-                                    let states = rpa_states_clone.lock().await;
-                                    states.get(&addr).and_then(|st| st.last_rssi)
+                        if let Some(mac) = lost_mac {
+                            if !still_has_open_rpa {
+                                let emitted_closed = {
+                                    let mut tracker = lid_tracker.lock().await;
+                                    tracker
+                                        .get_mut(&mac.to_uppercase())
+                                        .is_some_and(|entry| entry.mark_closed_from_device_lost())
                                 };
-                                let rssi = dev_clone.rssi().await.ok().flatten().or(cached_rssi);
-                                process_manufacturer_data(
-                                    &data,
-                                    addr,
-                                    rssi,
-                                    &airpods_mac,
-                                    &fallback_name,
-                                    matched_enc_key,
-                                    &shared_state_clone,
-                                    &auto_connect_clone,
-                                    &lid_tracker_clone,
-                                    &rpa_states_clone,
-                                    monitor_started_at,
-                                )
-                                .await;
+                                if emitted_closed {
+                                    emit_lid_closed_event(&shared_state, &mac, "BLE DeviceLost");
+                                }
                             }
-                            bluer::DeviceEvent::PropertyChanged(bluer::DeviceProperty::Rssi(
-                                rssi,
-                            )) => {
+                        }
+                    }
+                    MonitorEvent::DeviceFound(devid) => {
+                        let addr = devid.device;
+                        if failed_macs.contains(&addr) {
+                            continue;
+                        }
+
+                        // When RSSI parameters are unset on the BlueZ AdvertisementMonitor, BlueZ
+                        // invokes DeviceFound on matching advertisements. Use repeat DeviceFound
+                        // events on an already-tracked RPA both as a zero-overhead lid-open
+                        // heartbeat and to catch same-RPA lid re-opens whose ManufacturerData
+                        // bytes didn't change.
+                        if active_tasks
+                            .get(&addr)
+                            .is_some_and(|handle| !handle.is_finished())
+                        {
+                            if let Some(airpods_mac) = verified_macs.get(&addr).cloned() {
                                 let now = Instant::now();
-                                let (cached_open, silence_expired) = {
-                                    let mut states = rpa_states_clone.lock().await;
+                                let (gap, last_obs_open, poll_allowed, cached_rssi) = {
+                                    let mut states = rpa_states.lock().await;
                                     if let Some(st) = states.get_mut(&addr) {
                                         let gap = now.duration_since(st.last_packet_at);
-                                        st.last_rssi = Some(rssi);
                                         st.last_packet_at = now;
+                                        let poll_allowed = st.last_poll_at.map_or(true, |t| {
+                                            now.duration_since(t) >= RECHECK_MIN_INTERVAL
+                                        });
                                         if gap >= LID_SILENCE_CLOSE_TIMEOUT {
                                             st.last_obs_open = false;
                                             st.last_open_frame = None;
-                                            (None, true)
-                                        } else if st.last_obs_open {
-                                            (st.last_open_frame.clone(), false)
-                                        } else {
-                                            (None, false)
                                         }
+                                        (gap, st.last_obs_open, poll_allowed, st.last_rssi)
                                     } else {
-                                        (None, false)
+                                        (LID_SILENCE_CLOSE_TIMEOUT, false, true, None)
                                     }
                                 };
 
-                                if let Some(frame) = cached_open {
-                                    maybe_emit_lid_from_frame(
-                                        &frame,
-                                        Some(rssi),
+                                let (needs_recheck, expired_closed) = {
+                                    let mut tracker = lid_tracker.lock().await;
+                                    let key = airpods_mac.to_uppercase();
+                                    if let Some(entry) = tracker.get_mut(&key) {
+                                        if gap < LID_SILENCE_CLOSE_TIMEOUT && last_obs_open {
+                                            let expired = entry.record_open_heartbeat(now);
+                                            (!entry.emitted_for_current_open, expired)
+                                        } else {
+                                            let expired = entry.expire_if_silent(now);
+                                            (!entry.is_open || !entry.emitted_for_current_open, expired)
+                                        }
+                                    } else {
+                                        (true, false)
+                                    }
+                                };
+
+                                if needs_recheck && poll_allowed {
+                                    {
+                                        let mut states = rpa_states.lock().await;
+                                        if let Some(st) = states.get_mut(&addr) {
+                                            st.last_poll_at = Some(now);
+                                        }
+                                    }
+                                    if let Ok(dev) = adapter.device(addr) {
+                                        let rssi = dev.rssi().await.ok().flatten().or(cached_rssi);
+                                        if let Ok(Some(data)) = dev.manufacturer_data().await {
+                                            let all_devices = load_devices();
+                                            let fallback_name =
+                                                resolve_saved_name(&all_devices, &airpods_mac);
+                                            let matched_enc_key =
+                                                resolve_enc_key(&all_devices, &airpods_mac);
+                                            process_manufacturer_data(
+                                                &data,
+                                                addr,
+                                                rssi,
+                                                &airpods_mac,
+                                                &fallback_name,
+                                                matched_enc_key,
+                                                &shared_state,
+                                                &auto_connect_cooldown,
+                                                &lid_tracker,
+                                                &rpa_states,
+                                                monitor_started_at,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                } else if expired_closed {
+                                    emit_lid_closed_event(
+                                        &shared_state,
                                         &airpods_mac,
-                                        &fallback_name,
-                                        &shared_state_clone,
-                                        &lid_tracker_clone,
-                                        monitor_started_at,
-                                    )
-                                    .await;
-                                } else if silence_expired {
-                                    if let Ok(Some(data)) = dev_clone.manufacturer_data().await {
+                                        "BLE silence timeout",
+                                    );
+                                }
+                            }
+                            continue;
+                        }
+
+                        let dev = match adapter.device(addr) {
+                            Ok(d) => d,
+                            Err(_) => continue,
+                        };
+                        let addr_str = addr.to_string();
+                        let all_devices = load_devices();
+
+                        let matched_airpods_mac = if let Some(mac) = verified_macs.get(&addr) {
+                            Some(mac.clone())
+                        } else {
+                            let mut found_mac = None;
+                            let mut has_any_irk = false;
+                            for (airpods_mac, device_data) in &all_devices {
+                                if device_data.type_ == DeviceType::AirPods {
+                                    if let Some(DeviceInformation::AirPods(info)) =
+                                        &device_data.information
+                                    {
+                                        if let Ok(irk_bytes) = hex::decode(&info.le_keys.irk) {
+                                            if irk_bytes.len() == 16 {
+                                                has_any_irk = true;
+                                                let irk: [u8; 16] =
+                                                    irk_bytes.as_slice().try_into().unwrap();
+                                                if verify_rpa(&addr_str, &irk) {
+                                                    info!(
+                                                        "Matched BLE RPA {} to AirPods {}",
+                                                        addr, airpods_mac
+                                                    );
+                                                    verified_macs
+                                                        .insert(addr, airpods_mac.clone());
+                                                    found_mac = Some(airpods_mac.clone());
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if found_mac.is_none() {
+                                if has_any_irk {
+                                    if failed_macs.len() > 2048 {
+                                        failed_macs.clear();
+                                    }
+                                    failed_macs.insert(addr);
+                                }
+                                continue;
+                            }
+                            found_mac
+                        };
+
+                        let Some(airpods_mac) = matched_airpods_mac else {
+                            continue;
+                        };
+
+                        let fallback_name = resolve_saved_name(&all_devices, &airpods_mac);
+                        let matched_enc_key = resolve_enc_key(&all_devices, &airpods_mac);
+
+                        let Ok(mut events) = dev.events().await else {
+                            continue;
+                        };
+
+                        let initial_rssi = dev.rssi().await.ok().flatten();
+
+                        // Capture the initial advertisement frame already cached on the Device before
+                        // the PropertyChanged stream starts, so a fresh-RPA lid-open packet is not missed.
+                        if let Ok(Some(initial_data)) = dev.manufacturer_data().await {
+                            process_manufacturer_data(
+                                &initial_data,
+                                addr,
+                                initial_rssi,
+                                &airpods_mac,
+                                &fallback_name,
+                                matched_enc_key,
+                                &shared_state,
+                                &auto_connect_cooldown,
+                                &lid_tracker,
+                                &rpa_states,
+                                monitor_started_at,
+                            )
+                            .await;
+                        }
+
+                        if let Some(old_handle) = active_tasks.remove(&addr) {
+                            old_handle.abort();
+                        }
+
+                        let shared_state_clone = shared_state.clone();
+                        let auto_connect_clone = Arc::clone(&auto_connect_cooldown);
+                        let lid_tracker_clone = Arc::clone(&lid_tracker);
+                        let rpa_states_clone = Arc::clone(&rpa_states);
+                        let dev_clone = dev.clone();
+
+                        let handle = tokio::spawn(async move {
+                            while let Some(ev) = events.next().await {
+                                match ev {
+                                    bluer::DeviceEvent::PropertyChanged(
+                                        bluer::DeviceProperty::ManufacturerData(data),
+                                    ) => {
+                                        let cached_rssi = {
+                                            let states = rpa_states_clone.lock().await;
+                                            states.get(&addr).and_then(|st| st.last_rssi)
+                                        };
+                                        let rssi =
+                                            dev_clone.rssi().await.ok().flatten().or(cached_rssi);
                                         process_manufacturer_data(
                                             &data,
                                             addr,
-                                            Some(rssi),
+                                            rssi,
                                             &airpods_mac,
                                             &fallback_name,
                                             matched_enc_key,
@@ -967,15 +1071,71 @@ pub async fn start_le_monitor(shared_state: SharedState) -> bluer::Result<()> {
                                         )
                                         .await;
                                     }
+                                    bluer::DeviceEvent::PropertyChanged(
+                                        bluer::DeviceProperty::Rssi(rssi),
+                                    ) => {
+                                        let now = Instant::now();
+                                        let (cached_open, silence_expired) = {
+                                            let mut states = rpa_states_clone.lock().await;
+                                            if let Some(st) = states.get_mut(&addr) {
+                                                let gap = now.duration_since(st.last_packet_at);
+                                                st.last_rssi = Some(rssi);
+                                                st.last_packet_at = now;
+                                                if gap >= LID_SILENCE_CLOSE_TIMEOUT {
+                                                    st.last_obs_open = false;
+                                                    st.last_open_frame = None;
+                                                    (None, true)
+                                                } else if st.last_obs_open {
+                                                    (st.last_open_frame.clone(), false)
+                                                } else {
+                                                    (None, false)
+                                                }
+                                            } else {
+                                                (None, false)
+                                            }
+                                        };
+
+                                        if let Some(frame) = cached_open {
+                                            maybe_emit_lid_from_frame(
+                                                &frame,
+                                                Some(rssi),
+                                                &airpods_mac,
+                                                &fallback_name,
+                                                &shared_state_clone,
+                                                &lid_tracker_clone,
+                                                monitor_started_at,
+                                            )
+                                            .await;
+                                        } else if silence_expired {
+                                            if let Ok(Some(data)) =
+                                                dev_clone.manufacturer_data().await
+                                            {
+                                                process_manufacturer_data(
+                                                    &data,
+                                                    addr,
+                                                    Some(rssi),
+                                                    &airpods_mac,
+                                                    &fallback_name,
+                                                    matched_enc_key,
+                                                    &shared_state_clone,
+                                                    &auto_connect_clone,
+                                                    &lid_tracker_clone,
+                                                    &rpa_states_clone,
+                                                    monitor_started_at,
+                                                )
+                                                .await;
+                                            }
+                                        }
+                                    }
+                                    _ => {}
                                 }
                             }
-                            _ => {}
-                        }
+                        });
+                        active_tasks.insert(addr, handle);
                     }
-                });
-                active_tasks.insert(addr, handle);
+                    _ => {}
+                }
             }
-            _ => {}
         }
     }
 
@@ -1015,8 +1175,6 @@ mod tests {
 
     #[test]
     fn parses_unencrypted_nibbles_and_ignores_out_of_case_lid() {
-        // AirPods Pro 2 (0x1420), status=0x20 (primary_left=1, in_case=0),
-        // pods_byte=0x97 (left=70%, right=90%), flags_and_case=0x8F (flags=0x8, case=unavailable)
         let out_of_case = make_unencrypted_frame([0x14, 0x20], 0x20, 0x97, 0x8F, 0x00);
         let frame = parse_proximity_frame(&out_of_case, None).unwrap();
         assert_eq!(frame.left_level, 70);
@@ -1024,13 +1182,11 @@ mod tests {
         assert_eq!(frame.case_level, -1);
         assert_eq!(frame.lid_observation(), LidObservation::Ignore);
 
-        // In-case open frame: status=0x75 (in_case=1, primary_left=1), case=70% (0x07), lid_open=true counter=1
         let in_case_open = make_unencrypted_frame([0x14, 0x20], 0x75, 0xA9, 0x47, 0x01);
         let frame = parse_proximity_frame(&in_case_open, None).unwrap();
         assert_eq!(frame.case_level, 70);
         assert_eq!(frame.lid_observation(), LidObservation::Open { counter: 1 });
 
-        // In-case closed frame even if case nibble is unavailable (0xF): must still report Closed
         let in_case_closed = make_unencrypted_frame([0x14, 0x20], 0x75, 0xA9, 0x0F, 0x09);
         let frame = parse_proximity_frame(&in_case_closed, None).unwrap();
         assert_eq!(
@@ -1040,56 +1196,96 @@ mod tests {
     }
 
     #[test]
-    fn silence_resets_open_state_so_same_counter_reopen_fires() {
+    fn open_lid_never_retriggers_during_11s_scan_gaps_and_closes_on_aacp() {
         let mut entry = LidTrackerEntry::default();
         let t0 = Instant::now();
 
-        // First open (counter=1) fires
-        assert!(entry.evaluate(LidObservation::Open { counter: 1 }, Some(-55), t0, false));
-        // Duplicate open 1s later does NOT fire
-        assert!(!entry.evaluate(
-            LidObservation::Open { counter: 1 },
-            Some(-56),
-            t0 + Duration::from_secs(1),
-            false
-        ));
-        // Lid closed without delivering Closed frame; 40s later opens again with SAME counter=1
-        assert!(entry.evaluate(
-            LidObservation::Open { counter: 1 },
-            Some(-54),
-            t0 + Duration::from_secs(41),
-            false
-        ));
+        // Lid opens
+        assert_eq!(
+            entry.evaluate(LidObservation::Open { counter: 1 }, Some(-51), t0, false),
+            LidEvalAction::EmitOpened
+        );
+        entry.on_aacp_case_open(t0 + Duration::from_millis(500));
+
+        // 10s, +5s, +11s sparse scan reports while lid stays open -> NEVER re-triggers
+        assert_eq!(
+            entry.evaluate(
+                LidObservation::Open { counter: 1 },
+                Some(-41),
+                t0 + Duration::from_secs(10),
+                false
+            ),
+            LidEvalAction::None
+        );
+        assert_eq!(
+            entry.evaluate(
+                LidObservation::Open { counter: 1 },
+                Some(-41),
+                t0 + Duration::from_secs(15),
+                false
+            ),
+            LidEvalAction::None
+        );
+        assert_eq!(
+            entry.evaluate(
+                LidObservation::Open { counter: 1 },
+                Some(-41),
+                t0 + Duration::from_secs(26),
+                false
+            ),
+            LidEvalAction::None
+        );
+
+        // Lid closes -> AACP reports Case Disconnected -> debounced close emits LidClosed
+        let t_close = t0 + Duration::from_secs(37);
+        entry.on_aacp_case_closed(t_close);
+        assert!(!entry.tick_watchdog(t_close + Duration::from_millis(300)));
+        assert!(entry.tick_watchdog(t_close + Duration::from_millis(700)));
+
+        // Re-opening 5s later with SAME counter=1 triggers immediately
+        assert_eq!(
+            entry.evaluate(
+                LidObservation::Open { counter: 1 },
+                Some(-39),
+                t_close + Duration::from_secs(5),
+                false
+            ),
+            LidEvalAction::EmitOpened
+        );
     }
 
     #[test]
-    fn prevents_dual_rpa_counter_ping_pong_and_out_of_case_false_positives() {
+    fn silence_resets_open_state_when_disconnected_from_aacp() {
         let mut entry = LidTrackerEntry::default();
         let t0 = Instant::now();
 
-        // Real open (counter=2)
-        assert!(entry.evaluate(LidObservation::Open { counter: 2 }, Some(-52), t0, false));
-        // Out-of-case bud frame (ignored)
-        assert!(!entry.evaluate(
-            LidObservation::Ignore,
-            Some(-50),
-            t0 + Duration::from_secs(1),
-            false
-        ));
-        // Secondary RPA reporting stale lower counter=1 while lid stayed open -> must NOT fire
-        assert!(!entry.evaluate(
-            LidObservation::Open { counter: 1 },
-            Some(-53),
-            t0 + Duration::from_secs(3),
-            false
-        ));
-        // Primary RPA reporting counter=2 again -> still must NOT fire (last_counter stayed 2)
-        assert!(!entry.evaluate(
-            LidObservation::Open { counter: 2 },
-            Some(-52),
-            t0 + Duration::from_secs(6),
-            false
-        ));
+        assert_eq!(
+            entry.evaluate(LidObservation::Open { counter: 1 }, Some(-55), t0, false),
+            LidEvalAction::EmitOpened
+        );
+        // 11s scan gap while lid stays open -> still open, does not expire
+        assert!(!entry.tick_watchdog(t0 + Duration::from_secs(11)));
+        assert_eq!(
+            entry.evaluate(
+                LidObservation::Open { counter: 1 },
+                Some(-54),
+                t0 + Duration::from_secs(11),
+                false
+            ),
+            LidEvalAction::None
+        );
+        // 19s silence after closing -> watchdog emits LidClosed
+        assert!(entry.tick_watchdog(t0 + Duration::from_secs(30)));
+        // Next open with same counter=1 fires cleanly
+        assert_eq!(
+            entry.evaluate(
+                LidObservation::Open { counter: 1 },
+                Some(-54),
+                t0 + Duration::from_secs(41),
+                false
+            ),
+            LidEvalAction::EmitOpened
+        );
     }
 
     #[test]
@@ -1097,21 +1293,27 @@ mod tests {
         let mut entry = LidTrackerEntry::default();
         let t0 = Instant::now();
 
-        // Opened across the room (-84 dBm) -> suppressed
-        assert!(!entry.evaluate(LidObservation::Open { counter: 1 }, Some(-84), t0, false));
-        // Brought next to tablet 1s later (-58 dBm) -> fires once
-        assert!(entry.evaluate(
-            LidObservation::Open { counter: 1 },
-            Some(-58),
-            t0 + Duration::from_secs(1),
-            false
-        ));
-        // Stays open next to tablet -> does not fire again
-        assert!(!entry.evaluate(
-            LidObservation::Open { counter: 1 },
-            Some(-55),
-            t0 + Duration::from_secs(3),
-            false
-        ));
+        assert_eq!(
+            entry.evaluate(LidObservation::Open { counter: 1 }, Some(-84), t0, false),
+            LidEvalAction::None
+        );
+        assert_eq!(
+            entry.evaluate(
+                LidObservation::Open { counter: 1 },
+                Some(-58),
+                t0 + Duration::from_secs(1),
+                false
+            ),
+            LidEvalAction::EmitOpened
+        );
+        assert_eq!(
+            entry.evaluate(
+                LidObservation::Closed { counter: 1 },
+                Some(-58),
+                t0 + Duration::from_secs(3),
+                false
+            ),
+            LidEvalAction::EmitClosed
+        );
     }
 }

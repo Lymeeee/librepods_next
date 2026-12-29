@@ -29,6 +29,21 @@ pub struct LidOpenedEvent {
     pub lid_counter: u8,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LidClosedEvent {
+    pub address: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AacpCaseSignal {
+    /// AACP reported a connected charging case battery (lid open with >=1 bud in case).
+    CaseOpen { address: String },
+    /// AACP reported charging case battery as Disconnected (lid closed or both buds out of case).
+    CaseClosed { address: String },
+    /// Classic BT / AACP link disconnected remotely (e.g. both buds in closed case).
+    Disconnected { address: String },
+}
+
 impl Default for ComponentBattery {
     fn default() -> Self {
         Self {
@@ -440,18 +455,24 @@ pub struct SharedState {
     next_session_id: Arc<AtomicU64>,
     change_tx: broadcast::Sender<AirPodsSnapshot>,
     lid_tx: broadcast::Sender<LidOpenedEvent>,
+    lid_closed_tx: broadcast::Sender<LidClosedEvent>,
+    aacp_case_tx: broadcast::Sender<AacpCaseSignal>,
 }
 
 impl SharedState {
     pub fn new() -> Self {
         let (change_tx, _) = broadcast::channel(64);
         let (lid_tx, _) = broadcast::channel(32);
+        let (lid_closed_tx, _) = broadcast::channel(32);
+        let (aacp_case_tx, _) = broadcast::channel(64);
         Self {
             snapshot: Arc::new(RwLock::new(AirPodsSnapshot::default())),
             active: Arc::new(RwLock::new(None)),
             next_session_id: Arc::new(AtomicU64::new(1)),
             change_tx,
             lid_tx,
+            lid_closed_tx,
+            aacp_case_tx,
         }
     }
 
@@ -465,6 +486,22 @@ impl SharedState {
 
     pub fn emit_lid_opened(&self, event: LidOpenedEvent) {
         let _ = self.lid_tx.send(event);
+    }
+
+    pub fn subscribe_lid_closed(&self) -> broadcast::Receiver<LidClosedEvent> {
+        self.lid_closed_tx.subscribe()
+    }
+
+    pub fn emit_lid_closed(&self, event: LidClosedEvent) {
+        let _ = self.lid_closed_tx.send(event);
+    }
+
+    pub fn subscribe_aacp_case(&self) -> broadcast::Receiver<AacpCaseSignal> {
+        self.aacp_case_tx.subscribe()
+    }
+
+    pub fn emit_aacp_case(&self, signal: AacpCaseSignal) {
+        let _ = self.aacp_case_tx.send(signal);
     }
 
     pub async fn get_snapshot(&self) -> AirPodsSnapshot {

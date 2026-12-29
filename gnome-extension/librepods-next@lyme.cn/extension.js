@@ -23,8 +23,9 @@ const MODE_ANC = 2;
 const MODE_TRANSPARENCY = 3;
 const MODE_ADAPTIVE = 4;
 
-// Matches GNOME Shell's OsdWindow HIDE_TIMEOUT (1500ms) + FADE_TIME (100ms).
-const LID_OSD_GUARD_MS = 1600;
+// Renew native GNOME Shell OSD before its 1500ms HIDE_TIMEOUT expires while
+// the AirPods case lid remains open and uninterrupted.
+const LID_OSD_KEEPALIVE_MS = 900;
 
 const IS_ZH = GLib.get_language_names().some(lang => lang.startsWith('zh'));
 
@@ -262,10 +263,14 @@ export default class LibrePodsNextExtension extends Extension {
         this._watchId = 0;
         this._signalSubId = 0;
         this._lidSignalSubId = 0;
+        this._lidClosedSignalSubId = 0;
         this._refreshing = false;
         this._modeButtons = new Map();
         this._batteryWidgets = {};
-        this._lidOsdGuardTimerId = 0;
+        this._lidOsdKeepaliveId = 0;
+        this._lidOsdActive = false;
+        this._lidOsdInterrupted = false;
+        this._lidOsdPayload = null;
         this._showingLidOsd = false;
         this._inManualVolumeScroll = false;
         this._volumeShowOsdPatch = null;
@@ -288,6 +293,7 @@ export default class LibrePodsNextExtension extends Extension {
     }
 
     disable() {
+        this._dismissLidOsd(false);
         this._restoreOsdGuards();
         if (this._signalSubId) {
             Gio.DBus.session.signal_unsubscribe(this._signalSubId);
@@ -296,6 +302,10 @@ export default class LibrePodsNextExtension extends Extension {
         if (this._lidSignalSubId) {
             Gio.DBus.session.signal_unsubscribe(this._lidSignalSubId);
             this._lidSignalSubId = 0;
+        }
+        if (this._lidClosedSignalSubId) {
+            Gio.DBus.session.signal_unsubscribe(this._lidClosedSignalSubId);
+            this._lidClosedSignalSubId = 0;
         }
         if (this._watchId) {
             Gio.bus_unwatch_name(this._watchId);
@@ -358,6 +368,10 @@ export default class LibrePodsNextExtension extends Extension {
     _buildMenu() {
         const menu = this._indicator.menu;
         menu.removeAll();
+        menu.connect('open-state-changed', (_menu, isOpen) => {
+            if (isOpen && this._lidOsdActive)
+                this._dismissLidOsd(true);
+        });
 
         const rootItem = new PopupMenu.PopupBaseMenuItem({
             activate: false,
@@ -641,6 +655,8 @@ export default class LibrePodsNextExtension extends Extension {
             else
                 btn.remove_style_class_name('librepods-mode-btn-active');
         }
+
+        this._syncActiveLidOsdFromState(s);
     }
 
     _onDaemonAppeared() {
@@ -680,10 +696,30 @@ export default class LibrePodsNextExtension extends Extension {
                 }
             );
         }
+        if (!this._lidClosedSignalSubId) {
+            this._lidClosedSignalSubId = Gio.DBus.session.signal_subscribe(
+                DBUS_NAME,
+                DBUS_IFACE,
+                'LidClosed',
+                DBUS_PATH,
+                null,
+                Gio.DBusSignalFlags.NONE,
+                (_conn, _sender, _path, _iface, _signal, params) => {
+                    try {
+                        const [json] = params.deepUnpack();
+                        this._onLidClosedJson(json);
+                    } catch (e) {
+                        console.error('[librepods-next] Failed to unpack LidClosed:', e);
+                    }
+                }
+            );
+        }
         this._fetchInitialState();
     }
 
     _onDaemonVanished() {
+        this._dismissLidOsd(false);
+        this._lidOsdInterrupted = false;
         if (this._signalSubId) {
             Gio.DBus.session.signal_unsubscribe(this._signalSubId);
             this._signalSubId = 0;
@@ -692,8 +728,31 @@ export default class LibrePodsNextExtension extends Extension {
             Gio.DBus.session.signal_unsubscribe(this._lidSignalSubId);
             this._lidSignalSubId = 0;
         }
+        if (this._lidClosedSignalSubId) {
+            Gio.DBus.session.signal_unsubscribe(this._lidClosedSignalSubId);
+            this._lidClosedSignalSubId = 0;
+        }
         this._state = defaultState();
         this._applyState();
+    }
+
+    _buildLidOsdPayload(address, name, isHeadphone, battery) {
+        const icon = isHeadphone ? this._maxGIcon : this._earbudsGIcon;
+        const displayName = name && name.trim().length > 0
+            ? name.trim()
+            : STRINGS.defaultName;
+        const clamped = Number.isFinite(battery) && battery >= 0
+            ? Math.max(0, Math.min(100, Math.round(battery)))
+            : -1;
+        return {
+            address: address || '',
+            name: displayName,
+            isHeadphone: Boolean(isHeadphone),
+            icon,
+            label: clamped >= 0 ? `${displayName} ${clamped}%` : displayName,
+            level: clamped >= 0 ? clamped / 100 : null,
+            maxLevel: clamped >= 0 ? 1 : null,
+        };
     }
 
     _onLidOpenedJson(json) {
@@ -704,11 +763,6 @@ export default class LibrePodsNextExtension extends Extension {
             console.error('[librepods-next] Failed to parse LidOpened JSON:', e);
             return;
         }
-
-        const icon = evt.is_headphone ? this._maxGIcon : this._earbudsGIcon;
-        const name = evt.name && evt.name.trim().length > 0
-            ? evt.name.trim()
-            : STRINGS.defaultName;
 
         let battery = -1;
         if (evt.is_headphone) {
@@ -722,32 +776,112 @@ export default class LibrePodsNextExtension extends Extension {
             battery = evt.case_battery;
         }
 
-        const clamped = battery >= 0
-            ? Math.max(0, Math.min(100, Math.round(battery)))
-            : -1;
-        const label = clamped >= 0 ? `${name} ${clamped}%` : name;
-        const level = clamped >= 0 ? clamped / 100 : null;
-        const maxLevel = clamped >= 0 ? 1 : null;
-
-        this._showNativeOsd(icon, label, level, maxLevel);
+        const payload = this._buildLidOsdPayload(
+            evt.address,
+            evt.name,
+            evt.is_headphone,
+            battery
+        );
+        this._startLidOsd(payload);
     }
 
-    _armLidOsdGuard() {
-        this._clearLidOsdGuard();
-        this._lidOsdGuardTimerId = GLib.timeout_add(
+    _onLidClosedJson(json) {
+        let evt = null;
+        try {
+            evt = JSON.parse(json);
+        } catch (e) {
+            console.error('[librepods-next] Failed to parse LidClosed JSON:', e);
+        }
+
+        if (
+            evt?.address &&
+            this._lidOsdPayload?.address &&
+            evt.address.toUpperCase() !== this._lidOsdPayload.address.toUpperCase()
+        ) {
+            return;
+        }
+
+        this._lidOsdInterrupted = false;
+        this._dismissLidOsd(false);
+    }
+
+    _syncActiveLidOsdFromState(state) {
+        if (!this._lidOsdActive || this._lidOsdInterrupted || !this._lidOsdPayload)
+            return;
+        if (!state || !state.connected || !state.address || !this._lidOsdPayload.address)
+            return;
+        if (state.address.toUpperCase() !== this._lidOsdPayload.address.toUpperCase())
+            return;
+
+        const component = state.is_headphone ? state.battery_headphone : state.battery_case;
+        if (!component || component.disconnected || component.level < 0)
+            return;
+
+        const next = this._buildLidOsdPayload(
+            state.address,
+            state.name || this._lidOsdPayload.name,
+            state.is_headphone,
+            component.level
+        );
+        if (
+            next.label !== this._lidOsdPayload.label ||
+            next.level !== this._lidOsdPayload.level
+        ) {
+            this._lidOsdPayload = next;
+            this._renderLidOsd();
+        }
+    }
+
+    _startLidOsdKeepalive() {
+        this._clearLidOsdKeepalive();
+        this._lidOsdKeepaliveId = GLib.timeout_add(
             GLib.PRIORITY_DEFAULT,
-            LID_OSD_GUARD_MS,
+            LID_OSD_KEEPALIVE_MS,
             () => {
-                this._lidOsdGuardTimerId = 0;
-                return GLib.SOURCE_REMOVE;
+                if (!this._lidOsdActive || this._lidOsdInterrupted || !this._lidOsdPayload) {
+                    this._lidOsdKeepaliveId = 0;
+                    return GLib.SOURCE_REMOVE;
+                }
+                this._renderLidOsd();
+                return GLib.SOURCE_CONTINUE;
             }
         );
     }
 
-    _clearLidOsdGuard() {
-        if (this._lidOsdGuardTimerId) {
-            GLib.source_remove(this._lidOsdGuardTimerId);
-            this._lidOsdGuardTimerId = 0;
+    _clearLidOsdKeepalive() {
+        if (this._lidOsdKeepaliveId) {
+            GLib.source_remove(this._lidOsdKeepaliveId);
+            this._lidOsdKeepaliveId = 0;
+        }
+    }
+
+    _interruptLidOsd() {
+        this._clearLidOsdKeepalive();
+        this._lidOsdActive = false;
+        this._lidOsdInterrupted = true;
+        this._lidOsdPayload = null;
+    }
+
+    _dismissLidOsd(markInterrupted) {
+        const wasActive = this._lidOsdActive;
+        this._clearLidOsdKeepalive();
+        this._lidOsdActive = false;
+        this._lidOsdPayload = null;
+        if (markInterrupted)
+            this._lidOsdInterrupted = true;
+
+        if (wasActive) {
+            const osd = Main.osdWindowManager;
+            if (osd && typeof osd.hideAll === 'function') {
+                this._showingLidOsd = true;
+                try {
+                    osd.hideAll();
+                } catch (e) {
+                    console.error('[librepods-next] Failed to hide OSD:', e);
+                } finally {
+                    this._showingLidOsd = false;
+                }
+            }
         }
     }
 
@@ -782,7 +916,7 @@ export default class LibrePodsNextExtension extends Extension {
 
         // Suppress automatic headphone/sink-switch volume OSD triggered by
         // OutputStreamSlider._portChanged() -> showOSD() while the lid-open
-        // battery OSD is on screen. Manual panel volume scrolling goes through
+        // battery OSD is active. Manual panel volume scrolling goes through
         // _handleScroll() -> showOSD(), so let it pass through and interrupt.
         const volumeOutput = Main.panel?.statusArea?.quickSettings?._volumeOutput;
         const volumeSlider = volumeOutput?._output;
@@ -810,16 +944,17 @@ export default class LibrePodsNextExtension extends Extension {
                 volumeSlider,
                 'showOSD',
                 orig => function (...args) {
-                    if (self._lidOsdGuardTimerId && !self._inManualVolumeScroll)
+                    if (self._lidOsdActive && !self._inManualVolumeScroll)
                         return;
                     return orig.apply(this, args);
                 }
             );
         }
 
-        // Release the guard immediately when any other OSD is shown (e.g. manual
-        // volume keys via gsd-media-keys -> ShowOSD, manual volume scroll,
-        // brightness keys) or when OSDs are explicitly hidden.
+        // Stop holding the lid-open OSD immediately when any other OSD is shown
+        // (e.g. manual volume keys via gsd-media-keys -> ShowOSD, manual volume
+        // scroll, brightness keys) or when OSDs are explicitly hidden, and do not
+        // re-show while the lid remains open.
         const osd = Main.osdWindowManager;
         if (osd && osd !== this._osdShowPatch?.obj) {
             this._restorePatch(this._osdShowPatch);
@@ -837,8 +972,8 @@ export default class LibrePodsNextExtension extends Extension {
                 osd,
                 showProp,
                 orig => function (...args) {
-                    if (!self._showingLidOsd && self._lidOsdGuardTimerId)
-                        self._clearLidOsdGuard();
+                    if (!self._showingLidOsd && self._lidOsdActive)
+                        self._interruptLidOsd();
                     return orig.apply(this, args);
                 }
             );
@@ -848,8 +983,8 @@ export default class LibrePodsNextExtension extends Extension {
                     osd,
                     'hideAll',
                     orig => function (...args) {
-                        if (!self._showingLidOsd && self._lidOsdGuardTimerId)
-                            self._clearLidOsdGuard();
+                        if (!self._showingLidOsd && self._lidOsdActive)
+                            self._interruptLidOsd();
                         return orig.apply(this, args);
                     }
                 );
@@ -858,7 +993,7 @@ export default class LibrePodsNextExtension extends Extension {
     }
 
     _restoreOsdGuards() {
-        this._clearLidOsdGuard();
+        this._clearLidOsdKeepalive();
         this._restorePatch(this._volumeShowOsdPatch);
         this._restorePatch(this._volumeScrollPatch);
         this._restorePatch(this._osdShowPatch);
@@ -867,25 +1002,43 @@ export default class LibrePodsNextExtension extends Extension {
         this._volumeScrollPatch = null;
         this._osdShowPatch = null;
         this._osdHideAllPatch = null;
+        this._lidOsdActive = false;
+        this._lidOsdInterrupted = false;
+        this._lidOsdPayload = null;
         this._showingLidOsd = false;
         this._inManualVolumeScroll = false;
     }
 
-    _showNativeOsd(icon, label, level, maxLevel) {
+    _startLidOsd(payload) {
         const osd = Main.osdWindowManager;
         if (!osd)
             return;
 
         this._installOsdGuards();
-        this._armLidOsdGuard();
+        this._lidOsdPayload = payload;
+        this._lidOsdActive = true;
+        this._lidOsdInterrupted = false;
+        this._renderLidOsd();
+        if (this._lidOsdActive)
+            this._startLidOsdKeepalive();
+    }
+
+    _renderLidOsd() {
+        const osd = Main.osdWindowManager;
+        const payload = this._lidOsdPayload;
+        if (!osd || !payload)
+            return;
+
         this._showingLidOsd = true;
         try {
             if (typeof osd.showAll === 'function')
-                osd.showAll(icon, label, level, maxLevel);
+                osd.showAll(payload.icon, payload.label, payload.level, payload.maxLevel);
             else if (typeof osd.show === 'function')
-                osd.show(-1, icon, label, level, maxLevel);
+                osd.show(-1, payload.icon, payload.label, payload.level, payload.maxLevel);
         } catch (e) {
-            this._clearLidOsdGuard();
+            this._clearLidOsdKeepalive();
+            this._lidOsdActive = false;
+            this._lidOsdPayload = null;
             console.error('[librepods-next] Failed to show OSD:', e);
         } finally {
             this._showingLidOsd = false;
